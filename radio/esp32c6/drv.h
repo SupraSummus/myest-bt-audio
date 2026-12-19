@@ -23,7 +23,8 @@
  * Its threads are the adapter's, which it builds of its own, child_give_own.
  * Of its eight regions the image takes the code region, its data, its block of RAM, the ROM, the modem and the SAR ADC,
  * and the program's needs the rest: the random number generator, or the link to the network process,
- * or the dump engine's bank and HP_SYSTEM, which take the two.
+ * or the dump engine's bank and HP_SYSTEM, which take the two;
+ * I2S and its clock take two more, which the root task makes the program's process with, lib/child.h's child_new_regions.
  */
 
 #include "radio.h" /* the board's: where the ROM's data, the dump engine's bank and the station's block lie */
@@ -43,11 +44,14 @@
  * DRV_NEED_I154: the 802.15.4 MAC's interrupt line, i154_line.
  * DRV_NEED_DUMP: the dump engine's bank, mapped into the program, and HP_SYSTEM, which gives the bank to the engine;
  * the root task takes the bank before anything else, so it needs the smaller block of RAM.
+ * DRV_NEED_I2S: I2S and its transmit clock, mapped into the program, i2s_dma, a channel of the GDMA from the program's RAM to I2S,
+ * and the DAC's pins, which the root task routes to I2S as the board wires them; on the ESP32-C6 alone.
  */
 #define DRV_NEED_RNG  0x1u
 #define DRV_NEED_NET  0x2u
 #define DRV_NEED_I154 0x4u
 #define DRV_NEED_DUMP 0x8u
+#define DRV_NEED_I2S  0x10u
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -169,6 +173,7 @@ struct drv {
     uint8_t listen;       /* the channel to hear, one mac_channel takes, or 0 */
     char probe[33];       /* the network to probe for while listening, or empty */
     uint32_t i154_line;   /* the 802.15.4 MAC's line, DRV_LINE_I154, to a program that needs it, DRV_NEED_I154 */
+    uint32_t i2s_dma;     /* a Dma from the program's block of RAM, its source, to I2S, its sink, with RIGHT_W, DRV_NEED_I2S */
     struct bulk_end link; /* which the driver lends the network process, connected before the start */
     /* From the root task, while it runs. */
     volatile uint32_t leave; /* the run is over: leave the network, and report DRV_LEFT */

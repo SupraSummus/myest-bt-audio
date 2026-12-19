@@ -1,0 +1,274 @@
+From f506f409022412af771ab7c2863168548f17b044 Mon Sep 17 00:00:00 2001
+From: Jan Rydzewski <flegmer@gmail.com>
+Date: Sat, 19 Dec 2026 23:57:18 +0100
+Subject: [PATCH 1/3] ESP32-C6: I2S lent as a device, with the two words of PCR
+ that make its transmit clock
+
+A program that plays audio holds I2S, 0x6000C000, as it holds SPI2,
+and the GDMA feeds it through request 3, DMA_REQUEST_I2S (Espressif's soc/esp32c6's gdma_channel.h).
+I2S has no buffer the CPU writes, so it sends only what a channel of BOOT_CAP_DMA reads.
+Neither 44.1 nor 48 kHz comes from the crystal or PLL_F160M by a whole divider,
+and the fractional one lies in PCR's I2S_TX_CLKM_DIV_CONF,
+so the board lends that word and I2S_TX_CLKM_CONF before it, eight bytes that reach no other device's clock,
+as BOOT_CAP_I2S_CLOCK; the rest of PCR stays the kernel's.
+The kernel turns I2S's registers' clock on and resets it at boot, as it does SPI2,
+and puts the two clock words back to their reset values, since a reset of the chip keeps PCR's.
+
+BOOT_CAP_COUNT grows to 36 on the C6, which moves BOOT_CAP_MORE_RAM to slot 35.
+
+make check passes its host parts: the seeds and the corpus on the host build, the MAC replays, lcd-test, net-test and sock-test;
+this machine has no QEMU and no lake, so its QEMU runs and model-test did not run.
+make BOARD=esp32c6 test escape passes, make BOARD=esp32c6 dma-test passes, and make BOARD=esp32c6 phymap
+lists the same accesses outside the frames, of PCR, PMU, LP_AON and LP_WDT, which the kernel makes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ design/boards.md             |  8 +++++---
+ kernel/board/esp32c6/board.c | 15 +++++++++++++++
+ kernel/board/esp32c6/board.h | 21 +++++++++++++--------
+ manual/targets.md            | 25 +++++++++++++++++++------
+ user/board/esp32c6/devices.h | 15 +++++++++++----
+ 5 files changed, 63 insertions(+), 21 deletions(-)
+
+diff --git a/design/boards.md b/design/boards.md
+index 9151675..e15f655 100644
+--- a/design/boards.md
++++ b/design/boards.md
+@@ -132,7 +132,8 @@ the random number generator's data register, read only, the eight bytes of LPPER
+ since the rest of LPPERI reaches the LP domain's clocks and resets,
+ the IO MUX and the GPIO matrix, the pins, which a program sets as its board wires them,
+ as the Wi-Fi system's root task sets the XIAO's RF switch,
+-and SPI2, which reaches memory only by a channel of the kernel's GDMA, as on the ESP32-C5;
++SPI2, which reaches memory only by a channel of the kernel's GDMA, as on the ESP32-C5,
++and I2S, which reaches it the same way, with the two words of PCR that make its transmit clock, so that a program picks its sample rate;
+ the nRF52840 lists GPIO, both ports in one block, which `user/blink.c` drives,
+ and its radio, which `user/thread/` drives in 802.15.4's mode and `user/observer/` in BLE's,
+ with TIMER2 for what is shorter than a kernel's step, as the kernel's timer keeps TIMER0 and TIMER1,
+@@ -172,7 +173,7 @@ and gives `dmac_memory` and `dmac_end`, which say which end of a channel is memo
+ and the controller's start, halt and read back.
+ The ESP32-C6's and the ESP32-C5's is the GDMA, `kernel/board/esp32/dma.c`: its three transmit channels, each reading memory into a device,
+ whole words at a time and at most eight of the GDMA's descriptors, 32736 bytes,
+-the memory any of the SRAM a frame holds, and the device SPI2, request 0 on the C6 and 1 on the C5, through a frame that holds its registers whole.
++the memory any of the SRAM a frame holds, and the device SPI2, request 0 on the C6 and 1 on the C5, or on the C6 I2S, request 3, through a frame that holds its registers whole.
+ The two differ in little, `GDMA_V2` in `board.h`: the C5's takes the descriptors' address in a register of its own,
+ reports a bus's refusal, and has a window onto memory, which the kernel keeps on the SRAM.
+ RP2350's is its DMA, `kernel/board/rp2350/dma.c`, on either kind of core: its sixteen channels, each reading memory into
+@@ -210,7 +211,8 @@ a CDC-ACM port on its own USB connector, which also resets the chip into the ROM
+ in hardware, whatever the flash holds, so a kernel that hangs at boot costs nothing but a write of the flash.
+ The ROM leaves the SAR ADC's registers in reset, where every write is dropped, and its clocks off;
+ the kernel takes it out and starts them, since `board.h` lists it,
+-and resets SPI2 and starts its clocks, its master clock at 80 MHz, PLL_F80M.
++and resets SPI2 and starts its clocks, its master clock at 80 MHz, PLL_F80M,
++and resets I2S, starts its registers' clock, and puts its transmit clock's words back to their reset values.
+ The kernel maps the image's first MiB of flash at `0x42800000` and the window onto flash, 1 MiB from `0x210000`, at `0x42000000`,
+ the MMU's only valid entries;
+ the Wi-Fi system's driver, too large for the SRAM, runs from the window.
+diff --git a/kernel/board/esp32c6/board.c b/kernel/board/esp32c6/board.c
+index 288f977..07f838c 100644
+--- a/kernel/board/esp32c6/board.c
++++ b/kernel/board/esp32c6/board.c
+@@ -19,6 +19,9 @@
+  * and does as much for SPI2, another device board.h lists, which it resets first,
+  * since a reset of the chip keeps PCR's and the controller's state alike;
+  * its function clock is PLL_F80M, 80 MHz, the most the controller takes, which the program divides further in SPI2's own registers.
++ * I2S is reset the same way, and the two words of PCR board.h lends with it, its transmit clock, are put back to their reset values,
++ * the crystal its source and 2 its divider, so that each program finds them as the chip comes up
++ * and picks its sample rate there (Espressif's soc/esp32c6's pcr_reg.h, the registers' defaults).
+  *
+  * Espressif's PHY library, libphy.a in the Wi-Fi driver, also sets a few registers of the PMU and LP_AON,
+  * which no program reaches, and only one way:
+@@ -82,6 +85,14 @@
+ #define PCR_SPI2_RST_EN       (1u << 1)
+ #define PCR_SPI2_CLKM_CONF    0x600960C4u
+ #define PCR_SPI2_CLKM_80M     ((1u << 22) | (1u << 20)) /* CLKM_EN, PLL_F80M */
++/* I2S's registers' clock and reset, and the transmit clock's words board.h lends, at their reset values, in PCR. */
++#define PCR_I2S_CONF          0x6009606Cu
++#define PCR_I2S_CLK_EN        (1u << 0)
++#define PCR_I2S_RST_EN        (1u << 1)
++#define PCR_I2S_TX_CLKM_CONF  0x60096070u
++#define PCR_I2S_TX_CLKM_RESET ((1u << 22) | (2u << 12)) /* CLKM_EN, the crystal, DIV_NUM 2 */
++#define PCR_I2S_TX_CLKM_DIV   0x60096074u
++#define PCR_I2S_TX_DIV_RESET  (1u << 9) /* DIV_Y 1, the rest 0: no fraction */
+ 
+ /* The radio's analog power, in the PMU, and the power detector's capacitance, in LP_AON. */
+ #define PMU_IMM_HP_CK_POWER      0x600B00CCu
+@@ -174,6 +185,10 @@ void board_init(void)
+     REG(PCR_SPI2_CONF) = PCR_SPI2_CLK_EN | PCR_SPI2_RST_EN;
+     REG(PCR_SPI2_CONF) = PCR_SPI2_CLK_EN;
+     REG(PCR_SPI2_CLKM_CONF) = PCR_SPI2_CLKM_80M;
++    REG(PCR_I2S_CONF) = PCR_I2S_CLK_EN | PCR_I2S_RST_EN;
++    REG(PCR_I2S_CONF) = PCR_I2S_CLK_EN;
++    REG(PCR_I2S_TX_CLKM_CONF) = PCR_I2S_TX_CLKM_RESET;
++    REG(PCR_I2S_TX_CLKM_DIV) = PCR_I2S_TX_DIV_RESET;
+ 
+     REG(PMU_RF_PWC) |= PMU_RF_I2C_ON;
+     REG(PMU_IMM_HP_CK_POWER) = PMU_TIE_HIGH_XPD_BB_I2C;
+diff --git a/kernel/board/esp32c6/board.h b/kernel/board/esp32c6/board.h
+index f6cb9ed..4a786e3 100644
+--- a/kernel/board/esp32c6/board.h
++++ b/kernel/board/esp32c6/board.h
+@@ -105,14 +105,17 @@
+  * the flash's among them, so that whoever holds the IO MUX can cut the flash off,
+  * HP_SYSTEM, whose SRAM_USAGE hands a bank of SRAM to the modem's dump engine, which then writes it,
+  * UTIME, the CLINT's copy of mtime for user mode, read only, for a program to read the counter with no call,
+- * and SPI2, the general-purpose SPI controller, read and write, whose clocks board.c sets: 80 MHz for its master clock;
+- * it reaches memory only through the GDMA, which is not listed, so it is no bus master to whoever holds it.
+- * PCR, PMU and the LP domain stay the kernel's: they reach the whole chip's clocks, power and resets.
++ * SPI2, the general-purpose SPI controller, read and write, whose clocks board.c sets: 80 MHz for its master clock,
++ * I2S, the audio serial controller, read and write, whose registers' clock board.c turns on,
++ * and the two words of PCR that make I2S's transmit clock, its source and its fractional divider, eight bytes,
++ * which reach no other device's clock, so that a program picks its own sample rate;
++ * SPI2 and I2S reach memory only through the GDMA, which is not listed, so neither is a bus master to whoever holds it.
++ * The rest of PCR, PMU and the LP domain stay the kernel's: they reach the whole chip's clocks, power and resets.
+  * The modem's two MACs, Wi-Fi's and 802.15.4's, are bus masters, which nothing confines,
+  * so whoever holds the modem reaches all RAM; see DESIGN.md, open decision 13.
+  * The dump engine is the modem's too, and whoever holds HP_SYSTEM as well can give it any bank, the kernel's too.
+  */
+-#define BOOT_DEVICES 11
++#define BOOT_DEVICES 13
+ #define DEVICE_RANGE_LIST                                       \
+     { U32(0x6000E000), U32(0x00001000), RIGHT_R | RIGHT_W },    \
+     { U32(0x600A0000), U32(0x00010000), RIGHT_R | RIGHT_W },    \
+@@ -124,11 +127,13 @@
+     { U32(0x60091000), U32(0x00001000), RIGHT_R | RIGHT_W },    \
+     { U32(0x60095000), U32(0x00001000), RIGHT_R | RIGHT_W },    \
+     { U32(0x20001c08), U32(0x00000008), RIGHT_R },             \
+-    { U32(0x60081000), U32(0x00001000), RIGHT_R | RIGHT_W },
++    { U32(0x60081000), U32(0x00001000), RIGHT_R | RIGHT_W },    \
++    { U32(0x6000C000), U32(0x00001000), RIGHT_R | RIGHT_W },    \
++    { U32(0x60096070), U32(0x00000008), RIGHT_R | RIGHT_W },
+ 
+ /*
+- * The DMA controller: the GDMA's three transmit channels, each reading memory into a device, SPI2 the one listed,
+- * whose request is 0; a transfer is whole words, and at most DMA_DESCRIPTORS of the GDMA's 4092-byte descriptors long.
++ * The DMA controller: the GDMA's three transmit channels, each reading memory into a device, SPI2 and I2S the ones listed,
++ * whose requests are 0 and 3, as Espressif's soc/esp32c6's gdma_channel.h numbers them; a transfer is whole words, and at most DMA_DESCRIPTORS of the GDMA's 4092-byte descriptors long.
+  * The C6's is the GDMA's first version, with no window onto memory. See esp32/dma.c.
+  */
+ #define DMA_FIRST        0u
+@@ -138,7 +143,7 @@
+ #define DMA_MOST         (DMA_DESCRIPTORS * 4092u)
+ #define GDMA_V2          0
+ #define GDMA_PCR_CONF    U32(0x600960BC)
+-#define GDMA_DEVICE_LIST { 0u, U32(0x60081000), U32(0x00001000) },
++#define GDMA_DEVICE_LIST { 0u, U32(0x60081000), U32(0x00001000) }, { 3u, U32(0x6000C000), U32(0x00001000) },
+ 
+ /*
+  * Interrupt line identifiers lie below IRQ_LINES; see irq.h.
+diff --git a/manual/targets.md b/manual/targets.md
+index 30893b0..ad73595 100644
+--- a/manual/targets.md
++++ b/manual/targets.md
+@@ -175,15 +175,15 @@ Interrupt lines:
+ | 1 to 77 | the interrupt matrix's sources; a line's number is the source's number in Espressif's `soc/interrupts.h` plus one; the Wi-Fi MAC's source 0 is line 1, and the USB Serial/JTAG controller's source is line 49 |
+ 
+ The root task is granted a frame over each of the devices in the next table, from `BOOT_CAP_DEVICES` up.
+-After them, in slot 33, it is granted `BOOT_CAP_MORE_RAM`:
++After them, in slot 35, it is granted `BOOT_CAP_MORE_RAM`:
+ an Untyped over the further block of RAM, 128 KiB from `0x40820000`.
+-So `BOOT_CAP_COUNT` is 34 here, and the root task's table has 80 slots.
++So `BOOT_CAP_COUNT` is 36 here, and the root task's table has 82 slots.
+ The board has no router, so `BOOT_CAP_ROUTES` is empty.
+ 
+ The devices are:
+ the SAR ADC, the whole modem, the eFuse's registers, the window onto flash, the ROM,
+ the random number generator's data register, the IO MUX and the GPIO matrix, HP_SYSTEM,
+-the clock's counter, and SPI2.
++the clock's counter, SPI2, I2S, and the two words of PCR that make I2S's transmit clock.
+ The SAR ADC and the modem are where `make BOARD=esp32c6 phymap` and `make BOARD=esp32c6 wifi-esp32c6-map`
+ find what ESP-IDF's PHY and Wi-Fi libraries reach.
+ 
+@@ -200,6 +200,8 @@ find what ESP-IDF's PHY and Wi-Fi libraries reach.
+ | 30 | `BOOT_CAP_HP_SYSTEM` | `0x60095000` | 4 KiB | HP_SYSTEM; its `SRAM_USAGE` gives a 128 KiB bank of SRAM to the modem's dump engine | read, write |
+ | 31 | `BOOT_CAP_COUNTER` | `0x20001C08` | 8 bytes | the CLINT's `UTIME`, a copy of `mtime` for user mode; the clock's counter, at the CPU clock of 160 MHz | read |
+ | 32 | `BOOT_CAP_SPI2` | `0x60081000` | 4 KiB | SPI2, the general-purpose SPI controller | read, write |
++| 33 | `BOOT_CAP_I2S` | `0x6000C000` | 4 KiB | I2S, the audio serial controller | read, write |
++| 34 | `BOOT_CAP_I2S_CLOCK` | `0x60096070` | 8 bytes | PCR's `I2S_TX_CLKM_CONF` and `I2S_TX_CLKM_DIV_CONF`: the source and the fractional divider of I2S's transmit clock, and nothing else's | read, write |
+ 
+ **The modem reaches all RAM.**
+ The modem has two MACs:
+@@ -213,7 +215,7 @@ into whichever bank `HP_SYSTEM` gives it, the kernel's too.
+ So a program that holds both the modem and HP_SYSTEM reaches all RAM as well.
+ 
+ **What is not listed.**
+-PCR, PMU and the LP domain are not listed.
++PCR, PMU and the LP domain are not listed, apart from the eight bytes of PCR for I2S's transmit clock.
+ The GDMA is not listed either, because it belongs to the kernel.
+ 
+ **DMA.**
+@@ -226,8 +228,9 @@ Each channel reads memory into a device:
+   It is named by the DMA request that the GDMA takes for it,
+   through a frame over all of the device's registers.
+ 
+-SPI2 is request 0, `DMA_REQUEST_SPI2` in `devices.h`.
+-It is the only listed device that the GDMA feeds.
++SPI2 is request 0, `DMA_REQUEST_SPI2` in `devices.h`,
++and I2S is request 3, `DMA_REQUEST_I2S`.
++They are the listed devices that the GDMA feeds.
+ A transfer is whole words, and starts at a word of the frame.
+ It is at most 32736 bytes, which is eight of the GDMA's descriptors.
+ 
+@@ -245,6 +248,16 @@ SPI2's clocks are in PCR too, so the kernel sets them at boot:
+ SPI2 sends the bytes that the CPU writes into its 64-byte buffer.
+ Or it sends the bytes that the GDMA reads from memory, through a channel of `BOOT_CAP_DMA`.
+ 
++I2S's registers' clock is in PCR too, so the kernel turns it on at boot:
++
++- The controller comes out of a reset of its own.
++- Its transmit clock's two words are set to their reset values:
++  the crystal as the source, and a divider of 2.
++  A program sets the sample rate there, through `BOOT_CAP_I2S_CLOCK`,
++  and divides further in I2S's own `I2S_TX_CONF1`.
++- I2S has no buffer that the CPU writes.
++  It sends only what the GDMA reads from memory.
++
+ The kernel also powers the radio's analog I2C buses,
+ and sets the power detector's capacitance, in the PMU and LP_AON.
+ ESP-IDF's PHY library would do the same.
+diff --git a/user/board/esp32c6/devices.h b/user/board/esp32c6/devices.h
+index 2f0da45..c3296ff 100644
+--- a/user/board/esp32c6/devices.h
++++ b/user/board/esp32c6/devices.h
+@@ -11,11 +11,13 @@
+  * the IO MUX and the GPIO matrix, read and write, the pins' functions, routes and levels,
+  * HP_SYSTEM, read and write, whose SRAM_USAGE gives a bank of SRAM to the modem's dump engine,
+  * UTIME, the CLINT's copy of mtime for user mode, read only,
+- * and SPI2, read and write, the general-purpose SPI controller, whose clocks the kernel sets: 80 MHz for its master clock,
+- * which reaches memory only by a channel of BOOT_CAP_DMA, its request DMA_REQUEST_SPI2.
++ * SPI2, read and write, the general-purpose SPI controller, whose clocks the kernel sets: 80 MHz for its master clock,
++ * which reaches memory only by a channel of BOOT_CAP_DMA, its request DMA_REQUEST_SPI2,
++ * I2S, read and write, the audio serial controller, which reaches memory the same way, its request DMA_REQUEST_I2S,
++ * and I2S's transmit clock, read and write, two words of PCR: its source and its fractional divider, at their reset values.
+  * A frame maps at its own address, so a program names a register by the device's base.
+  */
+-#define BOOT_DEVICES 11
++#define BOOT_DEVICES 13
+ #define BOOT_CAP_SARADC (BOOT_CAP_DEVICES + 0) /* the SAR ADC and the temperature sensor, 4 KiB */
+ #define BOOT_CAP_MODEM  (BOOT_CAP_DEVICES + 1) /* the modem, 64 KiB, with its MACs, which are bus masters */
+ #define BOOT_CAP_EFUSE  (BOOT_CAP_DEVICES + 2) /* the eFuse's registers, read only, 1 KiB */
+@@ -27,9 +29,12 @@
+ #define BOOT_CAP_HP_SYSTEM (BOOT_CAP_DEVICES + 8) /* HP_SYSTEM, which hands SRAM's banks to the dump engine, 4 KiB */
+ #define BOOT_CAP_COUNTER (BOOT_CAP_DEVICES + 9) /* UTIME, read only, 8 bytes */
+ #define BOOT_CAP_SPI2   (BOOT_CAP_DEVICES + 10) /* SPI2, the general-purpose SPI controller, 4 KiB */
++#define BOOT_CAP_I2S    (BOOT_CAP_DEVICES + 11) /* I2S, the audio serial controller, 4 KiB */
++#define BOOT_CAP_I2S_CLOCK (BOOT_CAP_DEVICES + 12) /* PCR's I2S_TX_CLKM_CONF and I2S_TX_CLKM_DIV_CONF, 8 bytes */
+ 
+-/* SPI2's request, as OP_DMA_END names the device a channel feeds. */
++/* SPI2's and I2S's requests, as OP_DMA_END names the device a channel feeds. */
+ #define DMA_REQUEST_SPI2 0u
++#define DMA_REQUEST_I2S  3u
+ 
+ /* The further block of RAM the boot grants as an Untyped from BOOT_CAP_RAM_BLOCKS up, beside the free RAM. */
+ #define BOOT_RAM_BLOCKS 1
+@@ -53,6 +58,8 @@
+ #define GPIO_BASE         0x60091000u
+ #define HP_SYSTEM_BASE    0x60095000u
+ #define SPI2_BASE         0x60081000u
++#define I2S_BASE          0x6000C000u
++#define I2S_CLOCK_BASE    0x60096070u /* PCR's I2S_TX_CLKM_CONF, then I2S_TX_CLKM_DIV_CONF */
+ #define FLASH_WINDOW_BASE  0x42000000u
+ #define FLASH_WINDOW_FLASH 0x00210000u /* where the window's first byte lies in flash */
+ 
+-- 
+2.56.1
+

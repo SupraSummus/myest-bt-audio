@@ -1,0 +1,93 @@
+From 788a253ce730d74be32a94ee4eb129d2daa8c9ed Mon Sep 17 00:00:00 2001
+From: Jan Rydzewski <flegmer@gmail.com>
+Date: Sun, 20 Dec 2026 00:02:34 +0100
+Subject: [PATCH 3/3] child_new_regions: a child made with more region slots
+ than CHILD_REGIONS
+
+A driver that maps more frames than most children, as the speaker's radio driver maps I2S and its clock beside the modem,
+asks for its region slots by count, at most what the machine allows; child_new asks for CHILD_REGIONS, as before.
+A slot costs the process's object its bytes alone: the PMP image loads the filled slots, not the count.
+TODO.md's item on the Wi-Fi driver's eight regions names it.
+
+make check passes its host parts, and make BOARD=esp32c6 lib-test passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ TODO.md          |  2 +-
+ user/lib/child.c | 12 +++++++++---
+ user/lib/child.h |  6 ++++++
+ 3 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/TODO.md b/TODO.md
+index 07cffd6..5444558 100644
+--- a/TODO.md
++++ b/TODO.md
+@@ -295,7 +295,7 @@ what is left:
+   What of the modem reaches memory before a driver programs it, and why there, is not known;
+   with the units off, as they are, such an access lands.
+ - The driver's process holds all eight regions, so anything more it needs takes a region from something it has.
+-  The C6 has sixteen entries, so a child made with more region slots than `CHILD_REGIONS`, which `child_new` could take, would lift that;
++  The C6 has sixteen entries, so a child made with more region slots than `CHILD_REGIONS`, by `child_new_regions`, would lift that;
+   so would a pager: a thread that, when another faults on a frame its process may have,
+   installs the frame in place of one it is not using and resumes the thread, which runs the access again.
+   The kernel allows it as it is, but writes a report of every fault into the log, so it suits frames touched seldom.
+diff --git a/user/lib/child.c b/user/lib/child.c
+index b578528..47b34bb 100644
+--- a/user/lib/child.c
++++ b/user/lib/child.c
+@@ -16,7 +16,7 @@ static uint32_t give_bits(struct self *s, uint32_t table, uint32_t dst, uint32_t
+     return KERR_OK;
+ }
+ 
+-static uint32_t build(struct self *s, struct child *c, uint32_t table_slots, uint32_t data_size)
++static uint32_t build(struct self *s, struct child *c, uint32_t table_slots, uint32_t data_size, uint32_t regions)
+ {
+     if (table_slots <= CHILD_FIRST || table_slots > CHILD_TABLE_MAX) {
+         s->what = "a child's table of a size that fits its pool";
+@@ -25,7 +25,7 @@ static uint32_t build(struct self *s, struct child *c, uint32_t table_slots, uin
+     c->table_slots = table_slots;
+     c->slots_given = CHILD_FIRST;
+     c->regions = (1u << CHILD_REGION_CODE) | (1u << CHILD_REGION_DATA);
+-    c->region_count = CHILD_REGIONS < s->region_most ? CHILD_REGIONS : s->region_most;
++    c->region_count = regions < s->region_most ? regions : s->region_most;
+     c->bits = CHILD_BIT_TIMER | CHILD_BIT_PARENT;
+ 
+     c->in_room = s->room.made != 0;
+@@ -74,10 +74,16 @@ static uint32_t build(struct self *s, struct child *c, uint32_t table_slots, uin
+ }
+ 
+ uint32_t child_new(struct self *s, struct child *c, const char *name, uint32_t table_slots, uint32_t data_size)
++{
++    return child_new_regions(s, c, name, table_slots, data_size, CHILD_REGIONS);
++}
++
++uint32_t child_new_regions(struct self *s, struct child *c, const char *name, uint32_t table_slots, uint32_t data_size,
++                           uint32_t regions)
+ {
+     memset(c, 0, sizeof(*c));
+     c->name = name;
+-    uint32_t status = build(s, c, table_slots, data_size);
++    uint32_t status = build(s, c, table_slots, data_size, regions);
+     if (status != KERR_OK) {
+         const char *what = s->what;
+         child_free(s, c);
+diff --git a/user/lib/child.h b/user/lib/child.h
+index d211743..d640bf6 100644
+--- a/user/lib/child.h
++++ b/user/lib/child.h
+@@ -119,6 +119,12 @@ struct child {
+  * A failure takes back what was made.
+  */
+ uint32_t child_new(struct self *s, struct child *c, const char *name, uint32_t table_slots, uint32_t data_size);
++/*
++ * The same, with regions region slots rather than CHILD_REGIONS, at most what the machine allows,
++ * for a child that maps more frames than most, as a driver its devices.
++ */
++uint32_t child_new_regions(struct self *s, struct child *c, const char *name, uint32_t table_slots, uint32_t data_size,
++                           uint32_t regions);
+ /*
+  * The parent's slot, derived with rights at most into the child's next free slot, which *at says;
+  * to take it back from one child alone, the parent gives each a slot derived for it.
+-- 
+2.56.1
+

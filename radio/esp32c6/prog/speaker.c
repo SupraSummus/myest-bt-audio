@@ -4,8 +4,8 @@
  *
  * Each layer is a module of its own, and this file only joins them, the HCI between the engine and the rest:
  * the radio, radio/br_c6/; the baseband, br_ll's engine, radio/br_ll/; the link manager, radio/lmp/;
- * L2CAP, SDP and AVDTP, radio/a2dp/sink.c; SBC, radio/a2dp/sbc.c.
- * Nothing reaches a DAC yet: every two seconds eight frames in a row are decoded, and their sound told.
+ * L2CAP, SDP and AVDTP, radio/a2dp/sink.c; SBC, radio/a2dp/sbc.c; the DAC, through I2S, radio/esp32c6/i2s.c.
+ * The stream's frames are decoded as they come, and played at the rate they say; every two seconds what plays is told.
  *
  * Keys: page= the source's address, aa:bb:cc:dd:ee:ff, paged again whenever the link fails or ends.
  * Run it with make radio PROG=speaker RADIO_CONFIG=file; DESIGN.md, "Testing", says how with a PC.
@@ -18,6 +18,7 @@
 #include "br_engine.h"
 #include "btc_lmp.h"
 #include "drv.h"
+#include "i2s.h"
 #include "lib/libc.h"
 #include "osi.h"
 #include "rvuos.h"
@@ -25,12 +26,13 @@
 #include "sink.h"
 #include "wifi/conf.h"
 
-DRV_PROGRAM("the speaker: A2DP over Basic Rate", DRV_NEED_RNG);
+DRV_PROGRAM("the speaker: A2DP over Basic Rate", DRV_NEED_RNG | DRV_NEED_I2S);
 
 #define ACL_HANDLE 0x0b00u /* the engine's one link's */
 
 static br_engine_t *engine;
-static uint8_t engine_mem[20480] __attribute__((aligned(8)));
+/* The engine's state, 10552 bytes as built on 2026-12-20, which br_engine_storage_size checks at the start. */
+static uint8_t engine_mem[11264] __attribute__((aligned(8)));
 static btc_lmp_t lmp;
 static bool lmp_on; /* a link is up, and the link manager runs on it */
 static uint8_t peer[6];
@@ -40,6 +42,7 @@ static uint32_t pages, conns;
 void drv_radio_off(void)
 {
     br_c6_off();
+    i2s_off();
 }
 
 /* The period's turn has come: true once per period, its start moved on. */
@@ -162,76 +165,102 @@ static void a2dp_log(void *ctx, const char *line)
     drv_say("a2dp: %s\n", line);
 }
 
-/* Eight frames in a row, kept whenever fewer are, for check_audio. */
-#define CHECK_FRAMES 8u
-static uint8_t check_buf[CHECK_FRAMES][128];
-static uint16_t check_len[CHECK_FRAMES];
-static uint32_t check_n;
+/* ---- the stream: SBC frames queued as the sink hands them up, decoded one a turn of the loop, played through I2S ---- */
+
+/*
+ * The queue holds 32 frames, some 85 ms at 48 kHz, of up to 128 bytes, as bitpool 53's 119 in joint stereo;
+ * a frame that finds it full, or is longer, is dropped.
+ * The decoder takes some 0.8 ms a frame, so one a turn leaves the radio's items their turns between.
+ */
+#define SBC_QUEUE     32u
+#define SBC_FRAME_MAX 128u
+static struct {
+    uint16_t len;
+    uint8_t f[SBC_FRAME_MAX];
+} sbc_q[SBC_QUEUE];
+static uint32_t sbc_head, sbc_tail, sbc_dropped, sbc_decoded, sbc_bad;
+static sbc_dec_t dec;
+static uint32_t i2s_dma, playing; /* the rate I2S plays at, 0 before the first frame */
+static const uint32_t sbc_rates[] = { 16000, 32000, 44100, 48000 }; /* by sbc_freq_t */
 
 static void a2dp_media(void *ctx, const uint8_t *frame, uint16_t len)
 {
     (void)ctx;
-    if (check_n < CHECK_FRAMES && len <= sizeof(check_buf[0])) {
-        memcpy(check_buf[check_n], frame, len);
-        check_len[check_n++] = len;
+    if (sbc_tail - sbc_head >= SBC_QUEUE || len > SBC_FRAME_MAX) {
+        sbc_dropped++;
+        return;
     }
+    memcpy(sbc_q[sbc_tail % SBC_QUEUE].f, frame, len);
+    sbc_q[sbc_tail % SBC_QUEUE].len = len;
+    sbc_tail++;
 }
 
 static const struct a2dp_sink_ops a2dp_ops = { .send = a2dp_send, .log = a2dp_log, .media = a2dp_media };
 
-/* Goertzel's power at the tone whose 2 cos(2 pi f / rate) is c, of the left channel of n stereo samples. */
-static float goertzel(const int16_t *pcm, uint32_t n, float c)
-{
-    float s1 = 0, s2 = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        float s0 = (float)pcm[2u * i] + c * s1 - s2;
-        s2 = s1;
-        s1 = s0;
-    }
-    return s1 * s1 + s2 * s2 - c * s1 * s2;
-}
-
 /*
- * The kept frames decoded, and told: the decoder's time, and of the left channel past the first two frames,
- * while the filter fills, its RMS, its frequency by its zero crossings, and its power at 440 Hz, the test tone's,
- * against 1 kHz's, at 48 kHz; the C6 has no cos, so 2 cos(2 pi f / 48000) is written out for each.
+ * What is played, checked: every two seconds the next CHECK_FRAMES frames' left channel is kept, past the first two frames
+ * of a rate, while the decoder's filter fills, and told: its RMS, and its frequency by its zero crossings.
  */
-static void check_audio(void)
+#define CHECK_FRAMES 8u
+static int16_t check_pcm[CHECK_FRAMES * SBC_MAX_PCM / 2u];
+static uint32_t check_n, check_frames, check_rate;
+static uint64_t check_at;
+
+static void check(const int16_t *pcm, uint32_t frames, uint32_t rate)
 {
-    static sbc_dec_t dec;
-    static int16_t pcm[CHECK_FRAMES * SBC_MAX_PCM];
-    sbc_dec_init(&dec);
-    uint32_t n = 0;
-    uint64_t t0 = osi_now_us();
-    for (uint32_t i = 0; i < check_n; i++) {
-        sbc_params_t p;
-        if (sbc_decode_frame(&dec, check_buf[i], check_len[i], pcm + 2u * n, &p) != 0u) {
-            n += p.blocks * 8u;
-        }
-    }
-    uint32_t us = (uint32_t)(osi_now_us() - t0);
-    check_n = 0;
-    if (n <= 256u) {
-        drv_say("speaker: decoded %u samples only\n", (unsigned)n);
+    if (check_frames == CHECK_FRAMES || osi_now_us() - check_at < 2000000u) {
         return;
     }
-    const int16_t *x = pcm + 512;
-    uint32_t m = n - 256u;
+    if (rate != check_rate) {
+        check_rate = rate;
+        check_n = check_frames = 0;
+    }
+    for (uint32_t i = 0; i < frames; i++) {
+        check_pcm[check_n++] = pcm[2u * i];
+    }
+    if (++check_frames < CHECK_FRAMES) {
+        return;
+    }
     uint64_t sq = 0;
     uint32_t crossings = 0;
-    for (uint32_t i = 0; i < m; i++) {
-        sq += (uint64_t)((int32_t)x[2u * i] * x[2u * i]);
-        crossings += i > 0 && (x[2u * i] >= 0) != (x[2u * i - 2u] >= 0);
+    for (uint32_t i = 0; i < check_n; i++) {
+        sq += (uint64_t)((int32_t)check_pcm[i] * check_pcm[i]);
+        crossings += i > 0 && (check_pcm[i] >= 0) != (check_pcm[i - 1u] >= 0);
     }
     uint32_t rms = 0;
-    while ((uint64_t)(rms + 1u) * (rms + 1u) <= sq / m) {
+    while ((uint64_t)(rms + 1u) * (rms + 1u) <= sq / check_n) {
         rms++;
     }
-    float p440 = goertzel(x, m, 1.9966836f), p1k = goertzel(x, m, 1.9828897f);
-    drv_say("speaker: decoded %u frames, %u samples in %u us; left RMS %u, %u Hz by its zero crossings; "
-            "440 Hz over 1 kHz: %d\n",
-            (unsigned)CHECK_FRAMES, (unsigned)n, (unsigned)us, (unsigned)rms, (unsigned)(crossings * 24000u / m),
-            p1k > 0.0f ? (int)(p440 / p1k) : -1);
+    drv_say("speaker: played %u samples at %u Hz: left RMS %u, %u Hz by its zero crossings\n", (unsigned)check_n,
+            (unsigned)rate, (unsigned)rms, (unsigned)(crossings * (rate / 2u) / check_n));
+    check_n = check_frames = 0;
+    check_at = osi_now_us();
+}
+
+/* The frame at the queue's head decoded and played, I2S started over at the frame's rate if it plays another. */
+static void play_one(void)
+{
+    static int16_t pcm[SBC_MAX_PCM];
+    if (sbc_head == sbc_tail) {
+        return;
+    }
+    sbc_params_t p;
+    uint16_t used = sbc_decode_frame(&dec, sbc_q[sbc_head % SBC_QUEUE].f, sbc_q[sbc_head % SBC_QUEUE].len, pcm, &p);
+    sbc_head++;
+    if (used == 0u) {
+        sbc_bad++;
+        return;
+    }
+    sbc_decoded++;
+    uint32_t rate = sbc_rates[p.freq];
+    if (rate != playing) {
+        playing = rate;
+        if (i2s_up(i2s_dma, rate) != 0) {
+            drv_say("speaker: I2S cannot play at %u Hz\n", (unsigned)rate);
+        }
+    }
+    check(pcm, p.blocks * 8u, rate);
+    i2s_write(pcm, p.blocks * 8u);
 }
 
 /* ---- the engine's HCI to the host ---- */
@@ -341,6 +370,14 @@ static void tell_stats(void)
                 (unsigned)as.media_packets, (unsigned)as.sbc_frames, (unsigned)as.sbc_bad,
                 a2dp_sink_streaming() ? ", streaming" : "");
     }
+    if (playing) {
+        struct i2s_stats is;
+        i2s_stats(&is);
+        drv_say("speaker: played: sbc %u decoded, %u bad, %u dropped; i2s %u Hz, %u written, %u dropped, %u underruns, "
+                "%u ms ahead\n",
+                (unsigned)sbc_decoded, (unsigned)sbc_bad, (unsigned)sbc_dropped, (unsigned)is.rate, (unsigned)is.written,
+                (unsigned)is.dropped, (unsigned)is.underruns, (unsigned)(is.ahead * 1000u / is.rate));
+    }
 }
 
 void drv_run(struct drv *d, struct self *own)
@@ -355,6 +392,8 @@ void drv_run(struct drv *d, struct self *own)
     drv_must("the engine's init", engine ? ESP_OK : ESP_FAIL);
     br_c6_attach(engine);
     a2dp_sink_init(&a2dp_ops);
+    sbc_dec_init(&dec);
+    i2s_dma = d->i2s_dma;
     child_report(&d->c, DRV_LISTENING);
     uint8_t a[6];
     br_engine_get_bdaddr(engine, a);
@@ -365,7 +404,7 @@ void drv_run(struct drv *d, struct self *own)
     br_engine_hci_from_host(engine, reset, sizeof(reset));
     page();
 
-    uint64_t t = osi_now_us(), told = t, lmp_tick = t, a2dp_tick = t, check_at = t;
+    uint64_t t = osi_now_us(), told = t, lmp_tick = t, a2dp_tick = t;
     for (;;) {
         child_answer(&d->c);
         if (d->leave) {
@@ -379,9 +418,8 @@ void drv_run(struct drv *d, struct self *own)
         for (; acl_head != acl_tail; acl_head++) {
             br_engine_hci_from_host(engine, acl_q[acl_head % ACL_QUEUE].h4, acl_q[acl_head % ACL_QUEUE].len);
         }
-        if (check_n == CHECK_FRAMES && every(&check_at, 2000000u)) {
-            check_audio();
-        }
+        play_one();
+        i2s_service();
         if (every(&a2dp_tick, 100000u)) {
             a2dp_sink_tick();
         }
@@ -393,5 +431,6 @@ void drv_run(struct drv *d, struct self *own)
         }
     }
     br_c6_off();
+    i2s_off();
     child_stop(&d->c, DRV_LEFT);
 }

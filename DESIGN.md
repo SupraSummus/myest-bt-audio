@@ -206,7 +206,7 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
 ## Where the code lives
 
 rvuos is the operating system and nothing more:
-its kernel, its libraries and its build, at the commit `README.md` names.
+its kernel, its libraries and its build, at the commit `README.md` names, with the patches of `rvuos-patches/`.
 Everything of the speaker lives in this repository,
 the radio's driver included, since the radio is part of the speaker.
 
@@ -215,7 +215,13 @@ the radio's driver included, since the radio is part of the speaker.
 - The build is rvuos's own, run from its checkout, `../rvuos` by default, by this repository's `Makefile`.
   `rvuos.mk` includes rvuos's `Makefile` and gives the driver here the include paths rvuos gives its own `user/`,
   and `RADIO_ESP` points rvuos's radio rules at the copy.
-  rvuos itself is not changed.
+- What the speaker needs of the operating system and rvuos lacks is changed in rvuos, in its own conventions and checks,
+  as commits on a branch of its checkout, kept here as `git format-patch` makes them, `rvuos-patches/`,
+  since this repository cannot name a commit of rvuos's that rvuos's own repository does not hold;
+  `make rvuos` applies them, and the build warns of a checkout whose tree is not theirs.
+  They are the operating system's, never the speaker's: I2S lent as a device, a DMA transfer that loops,
+  and a child made with more regions.
+  Open: whether rvuos takes them, after which `README.md` names its commit alone again.
 - A board port, as the C3's would be, still belongs in rvuos.
 
 No ESP-IDF: the speaker takes no SDK, and needs clang, lld, the LLVM tools, Python and esptool, as rvuos does.
@@ -262,8 +268,41 @@ the C6 pages the PC, pairs with Secure Simple Pairing, encrypts with E0,
 answers SDP as an A2DP sink, takes the PC's AVDTP configuration and start,
 and receives SBC that decodes to what the PC played.
 The decoder is fixed point, as the core has no FPU, and takes some 30 % of it at 48 kHz.
-Open: the link key kept in flash, so that a bonded PC is not paired again;
-and the samples out through I2S.
+Open: the link key kept in flash, so that a bonded PC is not paired again.
+
+## The sound out on the ESP32-C6
+
+**I2S, its clock and a channel of the GDMA are the program's; the pins are the root task's.**
+rvuos lends I2S as it lends SPI2, and with it the two words of PCR that make its transmit clock, eight bytes,
+since neither 44.1 nor 48 kHz comes from the crystal or PLL_F160M by a whole divider,
+and the stream, not the board, says the rate.
+I2S has no register the CPU writes samples into, so the GDMA feeds it, through a channel the kernel lends.
+The root task routes the DAC's pins, as "The DAC on the development board" wires them, to I2S's signals,
+as it sets the RF switch: the wiring is the board's, and the program only plays.
+The program's process takes ten regions, I2S and its clock beside the eight a radio program has.
+
+**The channel loops over a ring, and the clock says where it is.**
+A transfer may start only once the last has ended, so passes one after another would leave the DAC a gap at each:
+rvuos's `DMA_LOOP` has the channel read a ring of 32736 bytes, the longest transfer, round and round, 170 ms at 48 kHz.
+The program cannot read where the channel is, and needs not:
+I2S's clock is exact against the crystal the core's counter comes from, `radio/esp32c6/hw/i2s.md` measured to some 15 ppm,
+so the frame playing is the time since the start times the rate.
+The writer keeps 100 ms ahead of it, and never within some 5 ms of it, what the GDMA and I2S read ahead;
+behind the reader the ring is made silent, so a reader that catches up plays silence, not what played a lap before.
+I2S is the master, in Philips' format, 16-bit samples in 16-bit slots, BCK 32 times the rate,
+which is what the UDA1334A takes with its pins left open, as "The DAC" says.
+
+**The speaker decodes a frame each turn of its loop.**
+The sink hands up SBC frames, which a queue holds, and the loop decodes one each turn and writes it to the ring,
+so the radio's items keep their turns between frames of some 0.8 ms;
+the first frame of a rate starts I2S at it.
+
+Open:
+- The source's clock and the DAC's differ by their crystals, some tens of ppm, which nothing makes up for:
+  the ring's lead drifts until it drops a write that does not fit or the reader catches up,
+  each a jump in the sound, minutes apart at such a difference.
+  Matching the rates, by a sample left out or doubled now and then, or by resampling, is to be decided.
+- The speaker playing the PC's stream has not been heard yet: `tone`'s sine has been played, and the stream's path built, untried.
 
 ## Testing
 

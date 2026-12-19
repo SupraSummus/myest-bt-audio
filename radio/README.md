@@ -36,4 +36,9 @@ What this repository added:
   and the probes around it;
 - `esp32c6/prog/blesched.c`, BLE through the scheduler in hardware, and `esp32c6/hw/btsched.md`;
 - `esp32c6/prog/speaker.c`, the speaker, on `br_c6/` and the layers above it;
-- `esp32c6/hw/btbb.md`, "Runs on the board", what those runs measured.
+- `esp32c6/hw/btbb.md`, "Runs on the board", what those runs measured;
+- `esp32c6/i2s.c`, the sound out through I2S to the DAC, from a ring the GDMA reads round and round,
+  `esp32c6/prog/tone.c`, its test, and `esp32c6/hw/i2s.md`, what the test measured of I2S's clock;
+- in `esp32c6/root.c` and `drv.h`, `DRV_NEED_I2S`: the DAC's pins routed to I2S,
+  and I2S, its clock and a channel of the GDMA given to the program,
+  in a process of more regions than a child has by default, which rvuos has with `rvuos-patches/`.

@@ -79,6 +79,23 @@
 #define GPIO_ENABLE_W1TS     (GPIO_BASE + 0x24u)
 #define GPIO_FUNC_OUT_SEL(n) (GPIO_BASE + 0x554u + 4u * (n))
 #define GPIO_OUT_SEL_GPIO    128u /* the pin follows GPIO_OUT */
+#define GPIO_OUT_OEN_SEL     (1u << 9) /* the pin is driven while its GPIO_ENABLE bit is set, whatever the signal */
+
+#ifdef BOOT_CAP_I2S
+/*
+ * The DAC's pins, as DESIGN.md's "The DAC on the development board" has them wired on the XIAO ESP32-C6,
+ * and the signals of I2S's transmitter they carry, as Espressif's soc/esp32c6's gpio_sig_map.h numbers them.
+ */
+#define DAC_BCLK         19u
+#define DAC_WSEL         18u
+#define DAC_DIN          20u
+#define SIG_I2SO_BCK     13u
+#define SIG_I2SO_WS      14u
+#define SIG_I2SO_SD      15u
+#define DRV_I2S_REGIONS  2u /* I2S and its transmit clock, beyond CHILD_REGIONS */
+#else
+#define DRV_I2S_REGIONS  0u
+#endif
 
 /*
  * The driver's first thread, which it reads the overruns of, and on a chip whose libraries' accesses outside the frames
@@ -312,6 +329,38 @@ static void rf_switch(void)
     if (antenna == ANTENNA_UFL) {
         say(&kout, "root: this board has no RF switch, so antenna=ufl picks nothing\n");
     }
+}
+#endif
+
+#ifdef BOOT_CAP_I2S
+/* A pin driven by a signal of a device's, through the GPIO matrix. */
+static void pin_signal(uint32_t pin, uint32_t signal)
+{
+    volatile uint32_t *mux = (volatile uint32_t *)IO_MUX_GPIO(pin);
+    *mux = (*mux & ~IO_MUX_MCU_SEL) | IO_MUX_MCU_SEL_GPIO;
+    *(volatile uint32_t *)GPIO_FUNC_OUT_SEL(pin) = signal | GPIO_OUT_OEN_SEL;
+    *(volatile uint32_t *)GPIO_ENABLE_W1TS = 1u << pin;
+}
+
+/* The DAC's pins routed to I2S's transmitter, for a program that needs it, before it starts. */
+static void dac_pins(void)
+{
+    if (!(program.needs & DRV_NEED_I2S)) {
+        return;
+    }
+    uint32_t mux, gpio;
+    must("install the IO MUX", region_install(&self, BOOT_CAP_IO_MUX, RIGHT_R | RIGHT_W, &mux));
+    must("install the GPIO matrix", region_install(&self, BOOT_CAP_GPIO, RIGHT_R | RIGHT_W, &gpio));
+    pin_signal(DAC_BCLK, SIG_I2SO_BCK);
+    pin_signal(DAC_WSEL, SIG_I2SO_WS);
+    pin_signal(DAC_DIN, SIG_I2SO_SD);
+    must("uninstall the GPIO matrix", region_free(&self, gpio));
+    must("uninstall the IO MUX", region_free(&self, mux));
+    say(&kout, "root: the DAC's pins carry I2S: BCLK GPIO%u, WSEL GPIO%u, DIN GPIO%u\n", DAC_BCLK, DAC_WSEL, DAC_DIN);
+}
+#else
+static void dac_pins(void)
+{
 }
 #endif
 
@@ -649,7 +698,8 @@ static void driver_build(void)
 {
     struct child *c = &sys.driver;
     uint32_t region, lines;
-    must("build the driver", child_new(&self, c, "the driver", DRV_TABLE, DRV_DATA_SIZE));
+    uint32_t regions = CHILD_REGIONS + ((program.needs & DRV_NEED_I2S) ? DRV_I2S_REGIONS : 0u);
+    must("build the driver", child_new_regions(&self, c, "the driver", DRV_TABLE, DRV_DATA_SIZE, regions));
     struct drv *p = (struct drv *)c->page;
     /* Before the device frames, since the configuration says whether the driver gets them or the root keeps them. */
     configure(p);
@@ -674,6 +724,25 @@ static void driver_build(void)
         must("give the driver the dump's bank", child_map(&self, c, dump_bank.made, RIGHT_R | RIGHT_W, &region));
         must("give the driver HP_SYSTEM", child_map(&self, c, BOOT_CAP_HP_SYSTEM, RIGHT_R | RIGHT_W, &region));
     }
+#endif
+#ifdef BOOT_CAP_I2S
+    if (program.needs & DRV_NEED_I2S) {
+        uint32_t dma;
+        must("give the driver I2S", child_map(&self, c, BOOT_CAP_I2S, RIGHT_R | RIGHT_W, &region));
+        must("give the driver I2S's clock", child_map(&self, c, BOOT_CAP_I2S_CLOCK, RIGHT_R | RIGHT_W, &region));
+        /*
+         * The channel bound in the root's own pool, which keeps no slot of the child's pools once it is built,
+         * so that the Dma lasts the run; its ends the driver's RAM and I2S, which a revoke of either stops it at.
+         */
+        must("a slot", slot_new(&self, &dma));
+        must("a channel of the GDMA", rv_invoke(OP_DMA_CARVE, BOOT_CAP_DMA, 0, 1, dma));
+        must("the channel bound", rv_invoke(OP_DMA_BIND, dma, self.pool, dma, 0));
+        must("the channel's source, the driver's RAM", rv_invoke(OP_DMA_END, dma, DMA_SOURCE, drv_ram.made, 0));
+        must("the channel's sink, I2S", rv_invoke(OP_DMA_END, dma, DMA_SINK, BOOT_CAP_I2S, DMA_REQUEST_I2S));
+        must("give the driver the channel", child_give(&self, c, dma, RIGHT_W, &p->i2s_dma));
+    }
+#else
+    must("a program that needs I2S on a chip that lends it", (program.needs & DRV_NEED_I2S) ? KERR_INVALID_ARG : KERR_OK);
 #endif
     must("what the driver builds of its own",
          child_give_own(&self, c, DRV_OWN_POOL, DRV_OWN_LINES, 0, DRV_OWN_UNITS, DRV_OWN_SLOTS, &p->own));
@@ -890,6 +959,7 @@ int main(void)
     /* The driver's data a block of its own, built before the room is, which is the other children's. */
     driver_build();
     rf_switch();
+    dac_pins();
     if (trace_wanted) {
         /* After rf_switch, which takes the IO MUX and the GPIO for a moment and gives them back;
          * with trace=2 the root serves nothing, but reads the frames back there for the snapshot. */

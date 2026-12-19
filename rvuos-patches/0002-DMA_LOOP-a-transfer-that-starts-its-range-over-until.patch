@@ -1,0 +1,586 @@
+From b0e4008fcfb966295333e2b64b86699b42999008 Mon Sep 17 00:00:00 2001
+From: Jan Rydzewski <flegmer@gmail.com>
+Date: Sun, 20 Dec 2026 00:01:45 +0100
+Subject: [PATCH 2/3] DMA_LOOP: a transfer that starts its range over until a
+ stop, on the GDMA
+
+A DAC must never wait for its samples, and a start may come only once a pass has ended,
+so a driver that fed one pass after another would leave a gap at each.
+OP_DMA_START's a3 is now 0 for one pass or DMA_LOOP, which starts the range over each time it has moved it;
+it ends by a stop, a revoke of either end, a new end or the pool's destroy, as a transfer a device never finishes does.
+The range and the device are the ones the start checked either way, so a loop reaches nothing a pass would not,
+and the self-check reads it back as it reads a pass.
+
+The GDMA's loop is a ring of the same descriptors, the last naming the first and none marked SUC_EOF;
+the GDMA neither checks nor clears their OWNER bits, so the ring turns unwritten.
+DMA_LOOPS in board.h says a controller loops: the ESP32-C6's and the ESP32-C5's, and the fake one, which runs until a halt anyway.
+RP2350's does not, as a channel reloads its count but not its read address, and refuses DMA_LOOP with KERR_INVALID_ARG,
+as every board refuses any other a3, which it did before as an argument the operation did not read.
+
+host/ops.h gives a3 the mutator's ARG_FLAGS, tools/seed.py names DMA_LOOP,
+the seeds spell a3 0 in every start, and dma-loops-until-stopped starts a loop, an unknown kind, a start over a loop, a stop and a revoke.
+user/dma/ checks on silicon that a loop of 64 words brings them back four rounds over in order, still runs, refuses a start, and stops.
+
+make check passes its host parts, the new seed among them; this machine has no QEMU and no lake.
+make BOARD=esp32c6 dma-test passes: "a loop of 64 words: 256 back, 0 wrong, running on, another start refused";
+make BOARD=esp32c6 test escape passes.
+The ESP32-C5's dma-test and lcd did not run, no C5 being connected,
+and nor did the self-check's dma-test on the C6, whose SELFCHECK=1 kernel does not fit below its log, at 470679e as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ design/boards.md                        |  2 ++
+ design/io.md                            |  4 ++++
+ host/ops.h                              |  4 ++--
+ include/rvuos/abi.h                     | 10 ++++++---
+ kernel/board/esp32/dma.c                | 16 ++++++++-----
+ kernel/board/esp32c5/board.h            |  1 +
+ kernel/board/esp32c6/board.h            |  1 +
+ kernel/board/rp2350/dma.c               |  3 ++-
+ kernel/dma.c                            |  6 +++--
+ kernel/dma.h                            | 10 +++++++--
+ kernel/syscall.c                        |  9 ++++----
+ manual/programming-model.md             |  7 ++++++
+ manual/system-calls.md                  |  9 +++++++-
+ manual/targets.md                       |  3 +++
+ tests/seeds/dma-dies-with-pool          |  2 +-
+ tests/seeds/dma-loops-until-stopped     | 14 ++++++++++++
+ tests/seeds/dma-starts-within-its-frame | 28 +++++++++++------------
+ tools/seed.py                           |  4 +++-
+ user/dma/root.c                         | 30 +++++++++++++++++++++++++
+ 19 files changed, 126 insertions(+), 37 deletions(-)
+ create mode 100644 tests/seeds/dma-loops-until-stopped
+
+diff --git a/design/boards.md b/design/boards.md
+index e15f655..0ce777c 100644
+--- a/design/boards.md
++++ b/design/boards.md
+@@ -174,12 +174,14 @@ and the controller's start, halt and read back.
+ The ESP32-C6's and the ESP32-C5's is the GDMA, `kernel/board/esp32/dma.c`: its three transmit channels, each reading memory into a device,
+ whole words at a time and at most eight of the GDMA's descriptors, 32736 bytes,
+ the memory any of the SRAM a frame holds, and the device SPI2, request 0 on the C6 and 1 on the C5, or on the C6 I2S, request 3, through a frame that holds its registers whole.
++A loop is a ring of the same descriptors, the last naming the first, none marked as the end, `DMA_LOOPS`.
+ The two differ in little, `GDMA_V2` in `board.h`: the C5's takes the descriptors' address in a register of its own,
+ reports a bus's refusal, and has a window onto memory, which the kernel keeps on the SRAM.
+ RP2350's is its DMA, `kernel/board/rp2350/dma.c`, on either kind of core: its sixteen channels, each reading memory into
+ a transmit FIFO of a PIO block's state machine, named by its DREQ, through a frame over the PIO block whole,
+ whole words at a time and as many as the channel's 28-bit count;
+ a halt is the datasheet's abort, with RP2350-E5's workaround, `EN` cleared first.
++It does not loop: a channel reloads its count by itself but not its read address, short of a ring of a power of two.
+ QEMU's boards have `DMA_FAKE`, four channels of `kernel/dma.c` that move nothing, which the host shares;
+ the nRF52840 lends none, since its EasyDMA lies in each device, decision 42.
+ `make dma-test`, `user/dma/`, holds each board's controller to what the kernel says of it on silicon,
+diff --git a/design/io.md b/design/io.md
+index 0c02c08..6889c9f 100644
+--- a/design/io.md
++++ b/design/io.md
+@@ -137,6 +137,10 @@ the kernel checks the range and writes what the controller reads in its own memo
+ so a program that rewrites its memory meanwhile changes the bytes, never where they go.
+ The device paces the transfer, and it ends once every byte has moved, which `OP_CAP_INFO` tells;
+ `OP_DMA_STOP` stops it before.
++With `DMA_LOOP` it starts the range over each time instead, and ends only by a stop, as a transfer a device never finishes does,
++for a device that must not wait between transfers, a DAC: the driver writes behind the channel, at the device's pace.
++The range and the device are the ones the start checked either way, so a loop reaches nothing a pass would not;
++a board whose controller does not loop by itself, `DMA_LOOPS` 0, refuses it.
+ 
+ **Whatever takes an end away halts the channel first.**
+ Each end is a node, a `Frame` that names the `Dma`, below the `Frame` capability it was connected through, as a `Route`'s is,
+diff --git a/host/ops.h b/host/ops.h
+index 8a0e5f1..34e0537 100644
+--- a/host/ops.h
++++ b/host/ops.h
+@@ -37,7 +37,7 @@ enum arg_kind {
+     ARG_BITS,
+     ARG_LINE,
+     ARG_DELAY,        /* microseconds */
+-    ARG_FLAGS,        /* OP_IRQ_SET's */
++    ARG_FLAGS,        /* OP_IRQ_SET's, and OP_DMA_START's loop */
+     ARG_STEPS,        /* OP_TEST_PREEMPT's */
+     ARG_ADDRESS,      /* of a load or a store */
+     ARG_END,          /* a Route's end, ROUTE_EVENT or ROUTE_TASK, OP_ROUTE_SET's on or off, or a Dma's end */
+@@ -133,7 +133,7 @@ static const struct op_info op_table[OP_COUNT] = {
+     OP(OP_DMA_CARVE, CAP_DMA_LINE, CAP_DMA_LINE, ARG_OFFSET, ARG_COUNT, ARG_DST),
+     OP(OP_DMA_BIND, CAP_DMA_LINE, CAP_DMA, ARG_POOL, ARG_DST, ARG_NONE),
+     OP(OP_DMA_END, CAP_DMA, 0, ARG_END, ARG_FRAME, ARG_NAME),
+-    OP(OP_DMA_START, CAP_DMA, 0, ARG_OFFSET, ARG_SIZE, ARG_NONE),
++    OP(OP_DMA_START, CAP_DMA, 0, ARG_OFFSET, ARG_SIZE, ARG_FLAGS),
+     OP(OP_DMA_STOP, CAP_DMA, 0, ARG_NONE, ARG_NONE, ARG_NONE),
+ };
+ 
+diff --git a/include/rvuos/abi.h b/include/rvuos/abi.h
+index 37260a0..aa2ead0 100644
+--- a/include/rvuos/abi.h
++++ b/include/rvuos/abi.h
+@@ -779,15 +779,19 @@
+ #define DMA_SINK   1
+ /*
+  * Dma (RIGHT_W): start a transfer between the device and the bytes [a1, a1 + a2) of the memory end's frame,
+- * a1 = the offset, a2 = the length, a3 = 0.
++ * a1 = the offset, a2 = the length, a3 = 0 for one pass, or DMA_LOOP.
+  * Both are multiples of the board's grain, the length at least one grain and at most the board's longest transfer;
+- * see MANUAL.md, section 3. Anything else fails with KERR_INVALID_ARG.
++ * see MANUAL.md, section 3. Anything else fails with KERR_INVALID_ARG,
++ * as does DMA_LOOP on a board whose controller does not loop, DMA_LOOPS in its board.h.
+  * Fails with KERR_STATE unless both ends are connected and no transfer may still reach the memory.
+  * The kernel checks the range and writes what the controller reads of it in its own memory,
+  * so the channel reaches nothing beyond the range whatever the program does meanwhile;
+- * the device paces it, and the transfer ends once every byte is moved, which OP_CAP_INFO tells.
++ * the device paces it, and one pass ends once every byte is moved, which OP_CAP_INFO tells.
++ * A loop starts the range over each time it has moved it, and never ends by itself:
++ * OP_DMA_STOP ends it, as a revoke of either end, a new end and the destroy of the Dma's pool do.
+  */
+ #define OP_DMA_START 51
++#define DMA_LOOP     1
+ /*
+  * Dma (RIGHT_W): stop the channel; once the call returns no transfer reaches the memory. a1 to a3 are zero.
+  * A revoke of either end's frame, and the destroy of the Dma's pool, stop it the same way.
+diff --git a/kernel/board/esp32/dma.c b/kernel/board/esp32/dma.c
+index 0d8001d..6cc7eab 100644
+--- a/kernel/board/esp32/dma.c
++++ b/kernel/board/esp32/dma.c
+@@ -6,6 +6,10 @@
+  * so that a channel's source is memory and its sink a device.
+  * A channel follows a chain of descriptors in memory, each naming a buffer of at most 4095 bytes and the next,
+  * and feeds the device its PERI_SEL names, one of board.h's GDMA_DEVICE_LIST.
++ * One pass ends at the descriptor marked SUC_EOF, whose next is none;
++ * a loop marks none, and its last descriptor's next is its first, so the channel runs until a halt.
++ * The GDMA neither checks nor clears a descriptor's OWNER bit, OUT_CHECK_OWNER and OUT_AUTO_WRBACK being off,
++ * so the ring needs no rewriting as it turns (Espressif's ESP-IDF, soc/esp32c6's gdma_reg.h).
+  * The kernel writes a channel's descriptors in its own memory, DMA_DESCRIPTORS of them,
+  * so the channel reads only the range a start checked, whatever the program writes meanwhile.
+  * Nothing but the kernel reaches the GDMA's registers: board.h lists no frame over them.
+@@ -115,7 +119,7 @@ bool dmac_end(uint32_t channel, uint32_t end, uint32_t base, uint32_t size, uint
+     return false;
+ }
+ 
+-void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length)
++void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length, bool loop)
+ {
+     uint32_t c = channel - DMA_FIRST;
+     REG(GDMA_OUT_CONF0(c)) = OUT_RST;
+@@ -126,8 +130,8 @@ void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t le
+         uint32_t n = length < DSCR_MOST ? length : DSCR_MOST;
+         length -= n;
+         dscr[c][i].buffer = address;
+-        dscr[c][i].next = length != 0 ? (uint32_t)&dscr[c][i + 1] : 0;
+-        dscr[c][i].word = DSCR_OWNER | DSCR_SIZE(n) | DSCR_LENGTH(n) | (length == 0 ? DSCR_SUC_EOF : 0);
++        dscr[c][i].next = length != 0 ? (uint32_t)&dscr[c][i + 1] : loop ? (uint32_t)&dscr[c][0] : 0;
++        dscr[c][i].word = DSCR_OWNER | DSCR_SIZE(n) | DSCR_LENGTH(n) | (length == 0 && !loop ? DSCR_SUC_EOF : 0);
+         address += n;
+         if (length == 0) {
+             break;
+@@ -157,7 +161,7 @@ void dmac_halt(uint32_t channel)
+ }
+ 
+ /*
+- * Running from a start until the last descriptor is done, an error stops it, or a halt,
++ * Running from a start until the last descriptor is done, which a loop's never is, an error stops it, or a halt,
+  * and whenever the descriptors' state machine is not idle, as it is once halted, which the self-check so reads back.
+  */
+ bool dmac_running(uint32_t channel, uint32_t *device, uint32_t *address, uint32_t *length)
+@@ -169,8 +173,8 @@ bool dmac_running(uint32_t channel, uint32_t *device, uint32_t *address, uint32_
+     for (uint32_t i = 0; i < DMA_DESCRIPTORS; i++) {
+         LOOP_BOUND(DMA_DESCRIPTORS);
+         *length += DSCR_LENGTH_OF(dscr[c][i].word);
+-        if (dscr[c][i].next == 0) {
+-            break;
++        if (dscr[c][i].next != (uint32_t)&dscr[c][i + 1]) {
++            break; /* the last, whose next is none or, in a loop, the first */
+         }
+     }
+     return (started[c] && (REG(GDMA_OUT_INT_RAW(c)) & (OUT_TOTAL_EOF | OUT_DSCR_ERR | OUT_RESP_ERR)) == 0) ||
+diff --git a/kernel/board/esp32c5/board.h b/kernel/board/esp32c5/board.h
+index b2b6c6d..f6d1a9f 100644
+--- a/kernel/board/esp32c5/board.h
++++ b/kernel/board/esp32c5/board.h
+@@ -145,6 +145,7 @@
+ #define DMA_DESCRIPTORS  8u
+ #define DMA_MOST         (DMA_DESCRIPTORS * 4092u)
+ #define GDMA_V2          1
++#define DMA_LOOPS        1
+ #define GDMA_PCR_CONF    U32(0x600960C0)
+ #define GDMA_DEVICE_LIST { 1u, U32(0x60081000), U32(0x00001000) },
+ 
+diff --git a/kernel/board/esp32c6/board.h b/kernel/board/esp32c6/board.h
+index 4a786e3..051219f 100644
+--- a/kernel/board/esp32c6/board.h
++++ b/kernel/board/esp32c6/board.h
+@@ -142,6 +142,7 @@
+ #define DMA_DESCRIPTORS  8u
+ #define DMA_MOST         (DMA_DESCRIPTORS * 4092u)
+ #define GDMA_V2          0
++#define DMA_LOOPS        1
+ #define GDMA_PCR_CONF    U32(0x600960BC)
+ #define GDMA_DEVICE_LIST { 0u, U32(0x60081000), U32(0x00001000) }, { 3u, U32(0x6000C000), U32(0x00001000) },
+ 
+diff --git a/kernel/board/rp2350/dma.c b/kernel/board/rp2350/dma.c
+index 80a3c78..a6cfbde 100644
+--- a/kernel/board/rp2350/dma.c
++++ b/kernel/board/rp2350/dma.c
+@@ -84,8 +84,9 @@ bool dmac_end(uint32_t channel, uint32_t end, uint32_t base, uint32_t size, uint
+            PIO_BLOCK <= size - (block - base);
+ }
+ 
+-void dmac_start(uint32_t channel, uint32_t dreq, uint32_t address, uint32_t length)
++void dmac_start(uint32_t channel, uint32_t dreq, uint32_t address, uint32_t length, bool loop)
+ {
++    (void)loop; /* never asked: board.h says no DMA_LOOPS, as a channel reloads its count but not its read address */
+     started[channel - DMA_FIRST] = address;
+     REG(DMA_READ_ADDR(channel)) = address;
+     REG(DMA_WRITE_ADDR(channel)) = PIO_FIFO(dreq);
+diff --git a/kernel/dma.c b/kernel/dma.c
+index 30df2d9..db64438 100644
+--- a/kernel/dma.c
++++ b/kernel/dma.c
+@@ -91,8 +91,9 @@ bool dmac_end(uint32_t channel, uint32_t end, uint32_t base, uint32_t size, uint
+     return true;
+ }
+ 
+-void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length)
++void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length, bool loop)
+ {
++    (void)loop; /* a fake transfer runs until a halt either way */
+     fake[channel - DMA_FIRST].device = device;
+     fake[channel - DMA_FIRST].address = address;
+     fake[channel - DMA_FIRST].length = length;
+@@ -139,12 +140,13 @@ bool dmac_end(uint32_t channel, uint32_t end, uint32_t base, uint32_t size, uint
+     return false;
+ }
+ 
+-void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length)
++void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length, bool loop)
+ {
+     (void)channel;
+     (void)device;
+     (void)address;
+     (void)length;
++    (void)loop;
+ }
+ 
+ void dmac_halt(uint32_t channel)
+diff --git a/kernel/dma.h b/kernel/dma.h
+index c5f2865..af114c1 100644
+--- a/kernel/dma.h
++++ b/kernel/dma.h
+@@ -25,6 +25,7 @@
+ #undef DMA_GRAIN
+ #undef DMA_MOST
+ #undef DMA_FAKE
++#undef DMA_LOOPS
+ #endif
+ #ifndef DMA_CHANNELS
+ #define DMA_FIRST    0u
+@@ -35,6 +36,10 @@
+ #ifndef DMA_FAKE
+ #define DMA_FAKE 0
+ #endif
++/* Whether the controller starts a range over by itself, which OP_DMA_START's DMA_LOOP asks; the fake one runs on anyway. */
++#ifndef DMA_LOOPS
++#define DMA_LOOPS (DMA_FAKE && DMA_CHANNELS != 0)
++#endif
+ /*
+  * Whether the kernel lends any channel: where it lends none, no DmaLine or Dma ever exists,
+  * so the code that acts on one is dead, and the compiler leaves it out on this constant.
+@@ -52,7 +57,8 @@ struct dma;
+  * dmac_memory: which end of a channel lies in memory, DMA_SOURCE or DMA_SINK; the other is a device.
+  * dmac_end: the word the controller takes for an end of a channel, named name within the frame [base, base + size),
+  * false if the frame holds no such end: memory the controller may reach, named 0, or a device whole, by its request.
+- * dmac_start: the channel moves length bytes from address on, in memory, to or from the device the word names.
++ * dmac_start: the channel moves length bytes from address on, in memory, to or from the device the word names,
++ * and with loop, on a board with DMA_LOOPS, starts them over each time, until a halt.
+  * dmac_halt: the channel moves nothing from now on, and reaches no memory once it returns.
+  * dmac_running: whether the channel may still reach memory, and, if so, the device's word and the range,
+  * as the controller and what it reads say, for the self-check to read back.
+@@ -60,7 +66,7 @@ struct dma;
+  */
+ uint32_t dmac_memory(uint32_t channel);
+ bool dmac_end(uint32_t channel, uint32_t end, uint32_t base, uint32_t size, uint32_t name, uint32_t *word);
+-void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length);
++void dmac_start(uint32_t channel, uint32_t device, uint32_t address, uint32_t length, bool loop);
+ void dmac_halt(uint32_t channel);
+ bool dmac_running(uint32_t channel, uint32_t *device, uint32_t *address, uint32_t *length);
+ void dmac_init(void);
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 3352f2b..9f2885d 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -972,8 +972,9 @@ static int op_dma(struct thread *t, const struct cap *cap, uint32_t op, const ui
+         return KERR_OK;
+     }
+     case OP_DMA_START: {
+-        uint32_t offset = arg[1], length = arg[2];
+-        if (offset % DMA_GRAIN != 0 || length % DMA_GRAIN != 0 || length == 0 || length > DMA_MOST) {
++        uint32_t offset = arg[1], length = arg[2], loop = arg[3];
++        if (offset % DMA_GRAIN != 0 || length % DMA_GRAIN != 0 || length == 0 || length > DMA_MOST ||
++            loop > (DMA_LOOPS ? DMA_LOOP : 0u)) {
+             return KERR_INVALID_ARG;
+         }
+         if (d->ends[DMA_SOURCE].type == CAP_NONE || d->ends[DMA_SINK].type == CAP_NONE || dma_busy(d)) {
+@@ -985,7 +986,7 @@ static int op_dma(struct thread *t, const struct cap *cap, uint32_t op, const ui
+             return KERR_INVALID_ARG;
+         }
+         uint32_t device = dmac_memory(d->channel) == DMA_SOURCE ? DMA_SINK : DMA_SOURCE;
+-        dmac_start(d->channel, dma_word(d, device), block_base(memory) + offset, length);
++        dmac_start(d->channel, dma_word(d, device), block_base(memory) + offset, length, loop == DMA_LOOP);
+         return KERR_OK;
+     }
+     case OP_DMA_STOP:
+@@ -1336,7 +1337,7 @@ static const struct op_shape op_shapes[OP_COUNT] = {
+     [OP_DMA_CARVE] = { CAP_DMA_LINE, 0, SHAPE_A123 },
+     [OP_DMA_BIND] = { CAP_DMA_LINE, RIGHT_W, SHAPE_A1 | SHAPE_A2 },
+     [OP_DMA_END] = { CAP_DMA, RIGHT_W, SHAPE_A123 },
+-    [OP_DMA_START] = { CAP_DMA, RIGHT_W, SHAPE_A1 | SHAPE_A2 },
++    [OP_DMA_START] = { CAP_DMA, RIGHT_W, SHAPE_A123 },
+     [OP_DMA_STOP] = { CAP_DMA, RIGHT_W, 0 },
+ };
+ 
+diff --git a/manual/programming-model.md b/manual/programming-model.md
+index 7040761..883112a 100644
+--- a/manual/programming-model.md
++++ b/manual/programming-model.md
+@@ -1264,6 +1264,13 @@ it just does so without the CPU.
+ A start while one may still do so fails with `KERR_STATE`.
+ `OP_DMA_STOP` stops a transfer before its end.
+ 
++A start with `DMA_LOOP` in `a3` makes a loop:
++the channel starts the range over each time it has moved it, until a stop.
++A device that must never wait for its bytes, such as an audio DAC, is fed this way.
++The driver writes each part of the range again after the channel has read it,
++and knows where the channel is from the device's own pace.
++A board whose controller cannot loop refuses `DMA_LOOP` (section 3).
++
+ ```c
+ /* SPI2 sends n bytes from offset of FRAME, which the program maps too, while the program goes on */
+ rv_invoke(OP_DMA_CARVE, BOOT_CAP_DMA, 0, 1, CHANNEL);
+diff --git a/manual/system-calls.md b/manual/system-calls.md
+index 51957b9..d9ce13b 100644
+--- a/manual/system-calls.md
++++ b/manual/system-calls.md
+@@ -1147,7 +1147,9 @@ Needs `RIGHT_W`.
+ 
+ - `a1`: the offset into the frame of the memory end.
+ - `a2`: the length.
+-- `a3`: 0.
++- `a3`: one of these:
++  - 0, for one pass over the range,
++  - `DMA_LOOP`, for a loop: the channel starts the range over each time it has moved it.
+ 
+ The rules for the range:
+ 
+@@ -1158,12 +1160,17 @@ The rules for the range:
+ Errors:
+ 
+ - `KERR_INVALID_ARG`: the range breaks one of these rules.
++- `KERR_INVALID_ARG`: `a3` is neither 0 nor `DMA_LOOP`,
++  or it is `DMA_LOOP` on a board whose controller does not loop (section 3).
+ - `KERR_STATE`: an end is not connected,
+   or a transfer may still reach the memory, as `OP_CAP_INFO` tells.
+ 
+ The channel moves the bytes to or from the device,
+ at the pace at which the device takes or gives them.
+ It reaches nothing outside the range, whatever the program writes in the meantime.
++One pass ends once every byte has moved.
++A loop never ends by itself:
++`OP_DMA_STOP` ends it, and so does anything else that stops a channel.
+ 
+ **`OP_DMA_STOP` (52).**
+ Stops the channel.
+diff --git a/manual/targets.md b/manual/targets.md
+index ad73595..7e6a824 100644
+--- a/manual/targets.md
++++ b/manual/targets.md
+@@ -233,6 +233,7 @@ and I2S is request 3, `DMA_REQUEST_I2S`.
+ They are the listed devices that the GDMA feeds.
+ A transfer is whole words, and starts at a word of the frame.
+ It is at most 32736 bytes, which is eight of the GDMA's descriptors.
++A channel loops: `OP_DMA_START` takes `DMA_LOOP`.
+ 
+ **What the kernel sets up.**
+ The ROM leaves the SAR ADC in reset.
+@@ -450,6 +451,7 @@ SPI2 is request 1, `DMA_REQUEST_SPI2` in `devices.h`.
+ It is the only listed device that the GDMA feeds.
+ A transfer is whole words, and starts at a word of the frame.
+ It is at most 32736 bytes, which is eight of the GDMA's descriptors.
++A channel loops: `OP_DMA_START` takes `DMA_LOOP`.
+ In addition, the GDMA's own window keeps every channel within the SRAM.
+ 
+ **The random number generator.**
+@@ -604,6 +606,7 @@ A transfer is whole words, and starts at a word of the frame.
+ It can be as long as the frame.
+ The FIFO's DREQ paces the transfer,
+ so the transfer reads no further ahead than the state machine takes.
++A channel does not loop: `OP_DMA_START` refuses `DMA_LOOP`.
+ 
+ **Console and watchdog.**
+ At boot, the kernel takes the USB controller out of reset, opens it to user mode in ACCESSCTRL,
+diff --git a/tests/seeds/dma-dies-with-pool b/tests/seeds/dma-dies-with-pool
+index 91b79ea..a01a877 100644
+--- a/tests/seeds/dma-dies-with-pool
++++ b/tests/seeds/dma-dies-with-pool
+@@ -3,7 +3,7 @@ actor 1 OP_DMA_CARVE slot BOOT_CAP_DMA a1 2 a2 1 a3 REPLAY_CAP_FREE+2
+ actor 1 OP_DMA_BIND slot REPLAY_CAP_FREE a1 REPLAY_CAP_POOL a2 REPLAY_CAP_FREE
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE a1 DMA_SOURCE a2 BOOT_CAP_DATA a3 0
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE a1 DMA_SINK a2 BOOT_CAP_UART a3 0
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE a1 0 a2 256
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE a1 0 a2 256 a3 0
+ actor 1 OP_DMA_BIND slot REPLAY_CAP_FREE+2 a1 BOOT_CAP_POOL a2 REPLAY_CAP_FREE+3
+ actor 1 OP_CAP_REVOKE slot BOOT_CAP_CAPTABLE a1 BOOT_CAP_POOL_RAM
+ actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE
+diff --git a/tests/seeds/dma-loops-until-stopped b/tests/seeds/dma-loops-until-stopped
+new file mode 100644
+index 0000000..43768bd
+--- /dev/null
++++ b/tests/seeds/dma-loops-until-stopped
+@@ -0,0 +1,14 @@
++actor 1 OP_DMA_CARVE slot BOOT_CAP_DMA a1 0 a2 1 a3 REPLAY_CAP_FREE
++actor 1 OP_DMA_BIND slot REPLAY_CAP_FREE a1 BOOT_CAP_POOL a2 REPLAY_CAP_FREE+1
++actor 1 OP_CAP_DERIVE slot BOOT_CAP_CAPTABLE a1 REPLAY_CAP_FREE+2 a2 BOOT_CAP_LOG a3 RIGHT_R
++actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SOURCE a2 REPLAY_CAP_FREE+2 a3 0
++actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SINK a2 BOOT_CAP_UART a3 4
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 2
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 DMA_LOOP
++actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+1
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 0
++actor 1 OP_DMA_STOP slot REPLAY_CAP_FREE+1
++actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+1
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 DMA_LOOP
++actor 1 OP_CAP_REVOKE slot BOOT_CAP_CAPTABLE a1 REPLAY_CAP_FREE+2
++actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+1
+diff --git a/tests/seeds/dma-starts-within-its-frame b/tests/seeds/dma-starts-within-its-frame
+index 068de68..f369501 100644
+--- a/tests/seeds/dma-starts-within-its-frame
++++ b/tests/seeds/dma-starts-within-its-frame
+@@ -1,39 +1,39 @@
+ actor 1 OP_DMA_CARVE slot BOOT_CAP_DMA a1 0 a2 1 a3 REPLAY_CAP_FREE
+ actor 1 OP_DMA_BIND slot REPLAY_CAP_FREE a1 BOOT_CAP_POOL a2 REPLAY_CAP_FREE+1
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 0
+ actor 1 OP_CAP_DERIVE slot BOOT_CAP_CAPTABLE a1 REPLAY_CAP_FREE+2 a2 BOOT_CAP_LOG a3 RIGHT_W
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SOURCE a2 REPLAY_CAP_FREE+2 a3 0
+ actor 1 OP_CAP_DERIVE slot BOOT_CAP_CAPTABLE a1 REPLAY_CAP_FREE+3 a2 BOOT_CAP_LOG a3 RIGHT_R
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SOURCE a2 REPLAY_CAP_FREE+3 a3 4
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 2 a2 REPLAY_CAP_FREE+3 a3 0
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SOURCE a2 REPLAY_CAP_FREE+3 a3 0
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 0
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SINK a2 BOOT_CAP_UART a3 2
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SINK a2 BOOT_CAP_UART a3 4
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 2 a2 64
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 0
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 0x2000
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0x1000 a2 4
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0xffc a2 8
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0xfffffffc a2 8
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0xffc a2 4
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 2 a2 64 a3 0
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 0 a3 0
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 0x2000 a3 0
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0x1000 a2 4 a3 0
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0xffc a2 8 a3 0
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0xfffffffc a2 8 a3 0
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0xffc a2 4 a3 0
+ actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+1
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 0
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SINK a2 BOOT_CAP_UART a3 8
+ actor 1 OP_DMA_STOP slot REPLAY_CAP_FREE+1
+ actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+1
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SINK a2 BOOT_CAP_UART a3 8
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 0x1000
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 0x1000 a3 0
+ actor 1 OP_CAP_REVOKE slot BOOT_CAP_CAPTABLE a1 REPLAY_CAP_FREE+3
+ actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+1
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 0
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+1 a1 DMA_SOURCE a2 BOOT_CAP_DATA a3 0
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+1 a1 0 a2 64 a3 0
+ actor 1 OP_CAP_DELETE slot BOOT_CAP_CAPTABLE a1 BOOT_CAP_UART
+ actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+1
+ actor 1 OP_DMA_CARVE slot BOOT_CAP_DMA a1 1 a2 1 a3 REPLAY_CAP_FREE+4
+ actor 1 OP_DMA_BIND slot REPLAY_CAP_FREE+4 a1 BOOT_CAP_POOL a2 REPLAY_CAP_FREE+4
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+4 a1 DMA_SINK a2 BOOT_CAP_DATA a3 0
+ actor 1 OP_DMA_END slot REPLAY_CAP_FREE+4 a1 DMA_SOURCE a2 BOOT_CAP_LOG a3 0
+-actor 1 OP_DMA_START slot REPLAY_CAP_FREE+4 a1 0 a2 128
++actor 1 OP_DMA_START slot REPLAY_CAP_FREE+4 a1 0 a2 128 a3 0
+ actor 1 OP_CAP_INFO slot REPLAY_CAP_FREE+4
+diff --git a/tools/seed.py b/tools/seed.py
+index ae5d580..dc67006 100755
+--- a/tools/seed.py
++++ b/tools/seed.py
+@@ -174,7 +174,9 @@ class Namer:
+             if v == self.all_rights:
+                 return "RIGHT_ALL"
+             return "|".join(n for bit, n in self.rights if v & bit)
+-        if kind == "ARG_FLAGS" and v == self.num["IRQ_SET_PERIOD"]:
++        if kind == "ARG_FLAGS" and op == "OP_DMA_START" and v == self.num["DMA_LOOP"]:
++            return "DMA_LOOP"
++        if kind == "ARG_FLAGS" and op != "OP_DMA_START" and v == self.num["IRQ_SET_PERIOD"]:
+             return "IRQ_SET_PERIOD"
+         if kind == "ARG_END" and op == "OP_ROUTE_END" and v in (self.num["ROUTE_EVENT"], self.num["ROUTE_TASK"]):
+             return "ROUTE_EVENT" if v == self.num["ROUTE_EVENT"] else "ROUTE_TASK"
+diff --git a/user/dma/root.c b/user/dma/root.c
+index 0b8517f..3b2edf9 100644
+--- a/user/dma/root.c
++++ b/user/dma/root.c
+@@ -5,6 +5,7 @@
+  * Its channel reads a frame of the free RAM into the loop. It checks
+  * that a transfer brings back every word of its range, from where its offset says,
+  * that the controller tells a start that a transfer still runs and when it ends,
++ * that a loop brings its range back round after round, and runs until a stop, where the board's controller loops,
+  * and that a cut, a revoke of the source's frame, its end connected anew or a stop, has the channel read no more:
+  * the memory is written over once the cut returns, and none of what was written may come back.
+  * The same run with no cut, the control, shows the loop would see a channel that reads on.
+@@ -37,6 +38,8 @@ enum {
+ #define WORDS  4096u /* a transfer's, 16 KiB */
+ #define BUFFER (WORDS * 4u)
+ #define BEFORE 64u /* the words the CPU takes before a cut */
++#define LOOPED 64u /* a loop's range, in words, whole grains of every board's loop */
++#define ROUNDS 4u  /* the rounds of it the CPU takes */
+ 
+ enum cut { CUT_NONE, CUT_REVOKE, CUT_END, CUT_STOP };
+ static const char *const cut_name[] = { "nothing, the control", "a revoke", "an end anew", "a stop" };
+@@ -102,6 +105,31 @@ static int echo(volatile uint32_t *memory, uint32_t offset, uint32_t salt)
+     return came == words && wrong == 0 && !more && !busy();
+ }
+ 
++/*
++ * Whether a loop over the buffer's first LOOPED words brings them back in order for ROUNDS rounds,
++ * still runs then, refuses another start, and stops at a stop; or, where the controller does not loop, is refused.
++ */
++static int looped(volatile uint32_t *memory, uint32_t salt)
++{
++    uint32_t w, came = 0, wrong = 0;
++    fill(memory, salt);
++    loop_ready(&loop);
++    uint32_t status = rv_invoke(OP_DMA_START, SLOT_DMA, 0, LOOPED * 4u, DMA_LOOP);
++    if (status == KERR_INVALID_ARG) {
++        say(&out, "dma: the board's controller does not loop\n");
++        return !busy();
++    }
++    expect("a loop's start", status);
++    for (; came < ROUNDS * LOOPED && loop_take(&loop, &w); came++) {
++        wrong += w != word(came % LOOPED, salt);
++    }
++    int running = busy(), refused = rv_invoke(OP_DMA_START, SLOT_DMA, 0, 4u, 0) == KERR_STATE;
++    expect("the loop's stop", rv_invoke(OP_DMA_STOP, SLOT_DMA, 0, 0, 0));
++    say(&out, "dma: a loop of %u words: %u back, %u wrong, %s, another start %s\n", LOOPED, came, wrong,
++        running ? "running on" : "ended", refused ? "refused" : "taken");
++    return came == ROUNDS * LOOPED && wrong == 0 && running && refused && !busy();
++}
++
+ /*
+  * Whether a transfer cut after the CPU took BEFORE words, its memory written over then, brings back none of what was written
+  * and no more of what was there than the loop held, or, cut by nothing, what was written.
+@@ -168,6 +196,8 @@ int main(void)
+     for (uint32_t i = 0; i < WORDS && loop_take(&loop, &w); i++) {
+     }
+     check("the transfer ends once the loop took it all", !busy());
++    check("a start of no kind the kernel knows is refused", rv_invoke(OP_DMA_START, SLOT_DMA, 0, 4u, 2u) == KERR_INVALID_ARG);
++    check("a loop brings its range back round after round, until a stop", looped(memory, 5));
+ 
+     check("with no cut the channel reads on after the memory is written over", cut(memory, CUT_NONE, 10));
+     check("a revoke stops the channel before it returns", cut(memory, CUT_REVOKE, 20));
+-- 
+2.56.1
+

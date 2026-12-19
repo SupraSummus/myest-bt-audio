@@ -109,6 +109,14 @@ first with no `tonemoved=1`, as a set that moved the local oscillator would take
 each set's carrier line, scaled by its PLL's frequency, must stand where its control's does, as `hw/dump.md`, "The clocks' source", says;
 a tone with a set is looped back only once that has been seen for the set.
 
+### The sound out
+
+A change to `i2s.c` or `prog/tone.c` runs `tone` with `run=15` at `rate=48000`, and with `run=3` at 44100, 32000 and 16000:
+each run's two passes must lie apart by their frames' time within 30 ppm, as `hw/i2s.md` says,
+and the 48 kHz run must tell no underrun and nothing dropped.
+A change to how `prog/speaker.c` plays runs it with a PC playing to it, as `DESIGN.md`, "Testing", says,
+and its log must tell what plays at the tone's frequency, with no underrun once the stream runs.
+
 ### The register map
 
 A change to `prog/regmap.c` or `user/radio/esp32c6/tools/regmap.py` runs the map with `channel=1`, and `user/radio/esp32c6/tools/regmap.py` must put its four passes together.

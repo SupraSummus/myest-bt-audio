@@ -10,6 +10,7 @@ What is known of the ESP32-C6's modem, a file a block:
 | `btbb.md` | the BLE and IEEE 802.15.4 baseband |
 | `dump.md` | the dump engine, which copies what the receiver hears into SRAM |
 | `rftest.md` | Espressif's RF test tool and its firmware as a source: how it loads and talks, its commands and the blocks each reaches |
+| `i2s.md` | I2S's transmitter and its clock, which are not the modem's, but which this driver plays the speaker's sound through |
 
 A fact says where it comes from and how sure it is:
 **known**, a source names it, an ESP-IDF header, a `libphy` debug string or a library function's name;
