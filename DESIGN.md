@@ -164,10 +164,72 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
      PCM at 44.1 kHz, 16 bits, stereo is 1411 kbit/s,
      which BLE's 2M PHY does not carry in practice,
      so the stream is compressed.
-   - A different radio or chip, with BR/EDR.
-2. **Where the speaker's programs live.**
+   - Basic Rate on a BLE radio, see "Bluetooth Classic on a BLE radio" below.
+   - A chip with a BR/EDR controller.
+     rvuos runs on the Pico 2 W, an RP2350 with a CYW43439,
+     whose Bluetooth is dual mode, BR/EDR and LE,
+     and whose vendor firmware, which rvuos loads, answers HCI
+     (rvuos's `user/wifi/BT.md`).
+     A2DP there needs a host and an SBC decoder of our own,
+     and no controller.
+     The price is the radio's closed firmware.
+2. **Which chip.**
+   The ESP32-C6 has BLE only, as the C3 has, so it does not bring A2DP either.
+   For a speaker on rvuos it is still ahead of the C3:
+   - rvuos runs on it already (`make BOARD=esp32c6`), while the C3 needs a port;
+   - rvuos drives its PHY and BLE baseband with code of its own
+     (rvuos's `user/radio/esp32c6/`), while the C3's radio is unknown;
+   - its core is RV32IMAC, which rvuos builds for;
+   - its 512 KiB of SRAM lie at one address;
+   - Espressif lists it as Bluetooth LE 5.3 certified, against the C3's 5.0.
+     Whether a link layer of our own keeps isochronous timing on its radio is unconfirmed all the same.
+   Boards with a C6 and a built-in 0.42" OLED are rarer;
+   a display can be wired over I2C instead.
+3. **Where the speaker's programs live.**
    A board port belongs in rvuos itself.
    The speaker's programs could live here,
    if rvuos's build learns to take programs from outside its tree,
    or in rvuos's `user/`, as its other applications do.
-3. **The amplifier and the speaker.**
+4. **The amplifier and the speaker.**
+
+## Bluetooth Classic on a BLE radio
+
+A2DP needs no EDR.
+Basic Rate carries about 723 kbit/s in its longest packets, DH5,
+and SBC at high quality takes about 330 kbit/s.
+Basic Rate and BLE's 1M PHY share GFSK at 1 Msymbol/s in the same band,
+and the same whitening polynomial, x^7 + x^4 + 1.
+Ubertooth receives Basic Rate on a radio not made for Bluetooth,
+so a generic GFSK radio can hear it.
+
+What differs at the radio, each a question for the silicon:
+
+- the modulation index, about 0.32 against BLE's 0.5:
+  the transmitter's deviation has to be settable,
+  and the receiver likely demodulates the smaller deviation with less sensitivity;
+- the channels, 79 at 1 MHz spacing against BLE's 40 at 2 MHz;
+- the hopping, a channel per 625 us slot, up to 1600 hops a second,
+  which leaves about 250 us to retune,
+  with transmissions on the slot boundaries;
+- the sync word, 64 bits against BLE's 32-bit access address:
+  a hardware correlator could match part of it and software check the rest;
+- forward error correction at rate 1/3 and 2/3, and another CRC,
+  which software computes at 160 MHz with room to spare.
+
+What differs above the radio, and where most of the work is:
+a Basic Rate controller written from nothing,
+
+- page scan, so that a phone can connect,
+- LMP, the link manager protocol,
+- Secure Simple Pairing, ECDH on P-256,
+  for which rvuos has elliptic-curve code in the ESP32-C6's WPA3 station,
+- encryption, E0 or AES-CCM,
+
+and a host: L2CAP, SDP, AVDTP, A2DP and an SBC decoder.
+The host is well described by the specification;
+the controller is the harder part, as it has to work with phones that are strict about timing.
+
+On the ESP32-C6, rvuos already has the tools to test the radio's questions:
+it drives the transmitter a sample at a time (rvuos's `user/radio/esp32c6/prog/txdc.c` and `prog/player.c`)
+and captures what the receiver hears (`prog/sampler.c`).
+The C3 has none of them yet.
