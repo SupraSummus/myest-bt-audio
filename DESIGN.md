@@ -246,6 +246,14 @@ whether the user makes the phone discoverable and the speaker inquires and pages
 or the speaker takes the slave's role for that once, with whatever the phone's address allows,
 and asks for a role switch.
 
+Where it stands, `radio/esp32c6/hw/btsched.md` says run by run:
+the C6 pages the PC, pairs with Secure Simple Pairing, encrypts with E0,
+answers SDP as an A2DP sink, takes the PC's AVDTP configuration and start,
+and receives SBC that decodes to what the PC played.
+Open: a decoder fast enough, in fixed point, as the core has no FPU;
+the link key kept in flash, so that a bonded PC is not paired again;
+and the samples out through I2S.
+
 ## Testing
 
 Development runs on an ESP32-C6FH4, revision v0.2, with 4 MB of embedded flash,
@@ -257,6 +265,8 @@ an Intel 8087:0026, dual mode, under BlueZ 5.88.
 `bluetoothctl` scans for BLE as an ordinary user,
 and BlueZ offers A2DP's sink and source,
 so the PC can be the speaker's phone and, later, the source's speaker.
+`tools/bt-agent.py` is BlueZ's agent while a test runs, so that pairing and authorizing the speaker need nobody at the PC;
+it answers for the speaker's address alone.
 
 ## Bluetooth Classic on a BLE radio
 

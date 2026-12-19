@@ -21,7 +21,7 @@ and which decisions are still open.
 
 ## Status
 
-No audio yet.
+Audio is received, not yet played.
 rvuos has no ESP32-C3 board,
 and the ESP32-C3 has Bluetooth Low Energy only,
 so the usual Bluetooth speaker profile, A2DP, is out of reach;
@@ -31,8 +31,9 @@ Meanwhile the work runs on an ESP32-C6 under rvuos,
 with the radio's driver in `radio/`:
 `make radio PROG=name RADIO_CONFIG=file` writes a program of `radio/esp32c6/prog/` into the board and runs it,
 see `Makefile` and `DESIGN.md`, "Where the code lives".
-The first, `bleadv`, drives the BLE packet engine directly,
-which ends its packets but is not yet heard.
+`brinq` pages a PC over Basic Rate, pairs with it, and receives its A2DP stream:
+the PC plays to it as to a speaker, and the SBC it sends decodes to the tone played.
+Decoding is not yet fast enough to keep up, and nothing reaches a DAC yet.
 
 ## Conventions
 

@@ -122,3 +122,9 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
   The PC sends the media in DM3, 3-slot packets, whatever LMP_max_slot says;
   with the 46 bytes the address gave, `rxlen=46`, not one DM3 came whole (2963 with a wrong CRC, DM1 and DH1 all right),
   so the address is derived with 200 in its sync word's fifth byte, and the RX read 1700 us after its first bytes.
+- **The audio decodes to the tone played** (`prog/brinq.c`, as above, with `radio/a2dp/sbc.c`):
+  runs of 8 consecutive SBC frames, every 2 s, decoded to 1024 samples of the left channel:
+  RMS 357 to 362 while the PC played a 440 Hz tone, 437 Hz by its zero crossings (to 31 Hz),
+  its power at 440 Hz 1218 to 123231 times that at 1 kHz, and RMS 0 once the tone had ended.
+  The decoder, floating point in the ROM's soft float, takes 86 to 99 ms for 8 frames, 11 to 12 ms a frame,
+  where 48 kHz needs 375 frames a second: four times too slow for the stream.

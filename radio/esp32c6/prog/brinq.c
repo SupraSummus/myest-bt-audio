@@ -19,6 +19,7 @@
 
 #include "br_engine.h"
 #include "btc_lmp.h"
+#include "sbc.h"
 #include "sink.h"
 #include "btbb.h"
 #include "devices.h"
@@ -592,12 +593,88 @@ static void a2dp_log(void *ctx, const char *line)
     drv_say("a2dp: %s\n", line);
 }
 
+/* A run of consecutive SBC frames kept for the check of the decoder, see check_audio. */
+#define CHECK_FRAMES 8u
+static uint8_t check_buf[CHECK_FRAMES][128];
+static uint16_t check_len[CHECK_FRAMES];
+static uint32_t check_n;
+static bool check_want;
+
 static void a2dp_media(void *ctx, const uint8_t *sbc, uint16_t len, uint8_t count)
 {
     (void)ctx;
-    (void)sbc;
-    (void)len;
     sbc_frames_seen += count;
+    uint16_t off = 0;
+    for (uint8_t i = 0; i < count && check_want && check_n < CHECK_FRAMES; i++) {
+        if (off + 4u > len || sbc[off] != 0x9c) {
+            break;
+        }
+        sbc_params_t p = { (sbc_freq_t)(sbc[off + 1] >> 6), (uint8_t)(4u * (((sbc[off + 1] >> 4) & 3u) + 1u)),
+                           (sbc_mode_t)((sbc[off + 1] >> 2) & 3u), (sbc_alloc_t)((sbc[off + 1] >> 1) & 1u), 8,
+                           sbc[off + 2] };
+        uint16_t fl = sbc_frame_length(&p);
+        if (fl > sizeof(check_buf[0]) || off + fl > len) {
+            break;
+        }
+        memcpy(check_buf[check_n], sbc + off, fl);
+        check_len[check_n++] = fl;
+        off = (uint16_t)(off + fl);
+    }
+    if (check_n == CHECK_FRAMES) {
+        check_want = false;
+    }
+}
+
+/* Goertzel's power of a tone of hz in n samples at rate, of the left channel of interleaved stereo. */
+static float goertzel(const int16_t *pcm, uint32_t n, uint32_t rate, float c)
+{
+    (void)rate;
+    float s1 = 0, s2 = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        float s0 = (float)pcm[2u * i] + c * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    return s1 * s1 + s2 * s2 - c * s1 * s2;
+}
+
+/* The kept frames decoded and told: the decoder's time, the left channel's RMS, and its power at 440 Hz, the
+ * test tone's, against 1 kHz's. 2 cos(2 pi f / 48000) for each, computed beforehand: the C6 has no cos. */
+static void check_audio(void)
+{
+    static sbc_dec_t dec;
+    static int16_t pcm[CHECK_FRAMES * 128u * 2u];
+    sbc_dec_init(&dec);
+    uint32_t n = 0;
+    uint64_t t0 = osi_now_us();
+    for (uint32_t i = 0; i < check_n; i++) {
+        sbc_params_t p;
+        if (sbc_decode_frame(&dec, check_buf[i], check_len[i], pcm + 2u * n, 128u, &p) != 0u) { /* bytes taken */
+            n += (uint32_t)p.blocks * 8u;
+        }
+    }
+    uint32_t us = (uint32_t)(osi_now_us() - t0);
+    uint64_t sq = 0;
+    for (uint32_t i = 256; i < n; i++) { /* past the first two frames, while the filter fills */
+        sq += (uint64_t)((int32_t)pcm[2u * i] * pcm[2u * i]);
+    }
+    uint32_t rms = 0;
+    uint64_t m = n > 256u ? sq / (n - 256u) : 0;
+    while ((uint64_t)(rms + 1u) * (rms + 1u) <= m) {
+        rms++;
+    }
+    float p440 = goertzel(pcm + 512, n > 256u ? n - 256u : 0, 48000, 1.9966836f); /* 2 cos(2 pi 440 / 48000) */
+    float p1k = goertzel(pcm + 512, n > 256u ? n - 256u : 0, 48000, 1.9828897f); /* 2 cos(2 pi 1000 / 48000) */
+    int ratio = p1k > 0.0f ? (int)(p440 / p1k) : -1;
+    uint32_t crossings = 0;
+    for (uint32_t i = 257; i < n; i++) {
+        crossings += (pcm[2u * i] >= 0) != (pcm[2u * i - 2u] >= 0);
+    }
+    uint32_t hz = n > 256u ? crossings * 48000u / 2u / (n - 256u) : 0; /* from the zero crossings */
+    drv_say("brinq: decoded %u frames, %u samples in %u us; left RMS %u, %u Hz by its zero crossings; "
+            "440 Hz over 1 kHz: %d\n",
+            (unsigned)check_n, (unsigned)n, (unsigned)us, (unsigned)rms, (unsigned)hz, ratio);
+    check_n = 0;
 }
 
 static const struct a2dp_sink_ops a2dp_ops = { .send = a2dp_send, .log = a2dp_log, .media = a2dp_media };
@@ -766,7 +843,7 @@ void drv_run(struct drv *d, struct self *own)
         drv_say("brinq: inquiry %s\n", br_engine_hci_from_host(engine, inquiry, sizeof(inquiry)) ? "taken" : "refused");
     }
 
-    uint64_t told = osi_now_us(), lmp_tick = told, a2dp_tick = told;
+    uint64_t told = osi_now_us(), lmp_tick = told, a2dp_tick = told, check_at = told;
     a2dp_sink_init(&a2dp_ops);
     for (;;) {
         child_answer(&d->c);
@@ -784,6 +861,13 @@ void drv_run(struct drv *d, struct self *own)
         while (acl_head != acl_tail) {
             br_engine_hci_from_host(engine, acl_q[acl_head % ACL_QUEUE].h4, acl_q[acl_head % ACL_QUEUE].len);
             acl_head++;
+        }
+        if (!check_want && check_n == CHECK_FRAMES) {
+            check_audio();
+            check_at = osi_now_us();
+        }
+        if (a2dp_sink_streaming() && !check_want && check_n == 0 && osi_now_us() - check_at >= 2000000u) {
+            check_want = true;
         }
         if (osi_now_us() - a2dp_tick >= 100000u) {
             a2dp_tick = osi_now_us();
