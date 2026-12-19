@@ -185,6 +185,18 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
      Whether a link layer of our own keeps isochronous timing on its radio is unconfirmed all the same.
    Boards with a C6 and a built-in 0.42" OLED are rarer;
    a display can be wired over I2C instead.
+
+   The ESP32-C5 has BLE only too, Bluetooth 5 (LE) in Espressif's words,
+   its certified version unchecked here.
+   Its BLE baseband is of the C6's family:
+   the same `bt_v3_2` block, grown by 0xA8 bytes (rvuos's `user/radio/esp32c5/hw/README.md`).
+   Against the C6 it has:
+   - a faster core, 240 MHz against 160 MHz;
+   - 384 KiB of SRAM against 512 KiB,
+     and in some packages, as the C5HR8 of Seeed's XIAO ESP32-C5, 8 MiB of PSRAM,
+     which rvuos grants with `PSRAM=1`;
+   - a radio rvuos has come less far with:
+     its PHY still starts through Espressif's `libphy.a`, and rvuos has not brought its BLE baseband up.
 3. **Where the speaker's programs live.**
    A board port belongs in rvuos itself.
    The speaker's programs could live here,
