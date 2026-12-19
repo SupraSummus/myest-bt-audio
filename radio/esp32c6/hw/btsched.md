@@ -106,3 +106,10 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
   an RX read as soon as the bytes after the access address appear, 50 us later for an ID, 380 us for any other;
   and items starting 150 us before their air time, where 60 and 0 hear nothing.
   The PC sent no packet with a CRC over 23 s of link: no LMP came, and none went, as this program runs no LMP.
+- **The link manager ran to its end with the PC** (`prog/brinq.c` with `radio/lmp/`, `page=68:54:5a:ef:b7:07`, `run=50`):
+  features, extended features, version, the PC's name ("plamisty"), host connection,
+  Secure Simple Pairing on P-192 with the public keys encapsulated, confirm, nonces and DHKey checks,
+  a link key, mutual authentication, the key size, and E0 encryption on, the engine's report status 0;
+  then the PC let us 3-slot packets. 27 PDUs in and 26 out; 33 packets with a CRC, none wrong.
+  The PC's DHKey check came 28 s after ours, as if it waited on its user;
+  BlueZ kept no record of the device after the run.

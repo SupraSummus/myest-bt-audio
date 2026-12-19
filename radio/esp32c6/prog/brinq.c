@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "br_engine.h"
+#include "btc_lmp.h"
 #include "btbb.h"
 #include "devices.h"
 #include "drv.h"
@@ -464,6 +465,93 @@ static void op_gauss(void *ctx, bool enable)
     (void)enable;
 }
 
+/* ---- the link manager, radio/lmp/, above the engine ---- */
+
+static btc_lmp_t lmp;
+static bool lmp_on;
+
+static void vendor(uint8_t sub, const uint8_t *data, uint8_t len)
+{
+    uint8_t cmd[4 + 7 + 40];
+    cmd[0] = 0x01;
+    cmd[1] = (uint8_t)(BR_HCI_OP_VENDOR_BRC6 & 0xffu);
+    cmd[2] = (uint8_t)(BR_HCI_OP_VENDOR_BRC6 >> 8);
+    cmd[3] = (uint8_t)(7u + len);
+    cmd[4] = BR_VENDOR_MAGIC_0;
+    cmd[5] = BR_VENDOR_MAGIC_1;
+    cmd[6] = BR_VENDOR_MAGIC_2;
+    cmd[7] = BR_VENDOR_MAGIC_3;
+    cmd[8] = sub;
+    cmd[9] = 0x00; /* the ACL handle, 0x0b00 */
+    cmd[10] = 0x0b;
+    memcpy(cmd + 11, data, len);
+    br_engine_hci_from_host(engine, cmd, (uint16_t)(11u + len));
+}
+
+static void lmp_send(void *ctx, const uint8_t *pdu, uint8_t len)
+{
+    (void)ctx;
+    uint8_t b[1 + 17];
+    b[0] = len;
+    memcpy(b + 1, pdu, len);
+    drv_say("brinq: LMP out op %u%s, %u bytes: %02x %02x %02x\n", pdu[0] >> 1,
+            (pdu[0] >> 1) == 127u ? " ext" : "", len, len > 1 ? pdu[1] : 0, len > 2 ? pdu[2] : 0, len > 3 ? pdu[3] : 0);
+    vendor(BR_VS_SEND_LMP, b, (uint8_t)(1u + len));
+}
+
+static void lmp_start_enc(void *ctx, const uint8_t en_rand[16], const uint8_t kc_prime[16])
+{
+    (void)ctx;
+    uint8_t b[32];
+    memcpy(b, en_rand, 16);
+    memcpy(b + 16, kc_prime, 16);
+    drv_say("brinq: LMP starts encryption\n");
+    vendor(BR_VS_START_ENC, b, 32);
+}
+
+static void lmp_random(void *ctx, uint8_t *out, size_t len)
+{
+    (void)ctx;
+    drv_random(out, len);
+}
+
+static void lmp_name(void *ctx, const char *name)
+{
+    (void)ctx;
+    drv_say("brinq: the peer's name is \"%s\"\n", name);
+}
+
+static void lmp_key(void *ctx, const uint8_t peer[6], const uint8_t key[16])
+{
+    (void)ctx;
+    (void)key;
+    drv_say("brinq: a link key with %02x:%02x:%02x:%02x:%02x:%02x\n", peer[5], peer[4], peer[3], peer[2], peer[1],
+            peer[0]);
+}
+
+static void lmp_done(void *ctx, bool ok, uint8_t err)
+{
+    (void)ctx;
+    drv_say("brinq: LMP setup %s, reason %02x\n", ok ? "done" : "failed", err);
+}
+
+static void lmp_slots(void *ctx, uint8_t n, uint8_t why, uint8_t err)
+{
+    (void)ctx;
+    drv_say("brinq: the peer lets us %u slots (why %u, err %02x)\n", n, why, err);
+    vendor(BR_VS_SET_TX_SLOTS, &n, 1);
+}
+
+static const btc_lmp_ops_t lmp_ops = {
+    .send_lmp = lmp_send,
+    .start_encryption = lmp_start_enc,
+    .random_bytes = lmp_random,
+    .on_remote_name = lmp_name,
+    .on_link_key = lmp_key,
+    .on_setup_done = lmp_done,
+    .on_peer_max_slots = lmp_slots,
+};
+
 static bool repage;      /* the last page failed: page again */
 static uint32_t pages, conns;
 
@@ -473,6 +561,12 @@ static void op_hci(void *ctx, const uint8_t *h4, uint16_t len)
     if (len >= 4 && h4[0] == 0x04 && h4[1] == 0x03) {
         if (h4[3] == 0) {
             conns++;
+            uint8_t own[6], peer[6];
+            br_engine_get_bdaddr(engine, own);
+            memcpy(peer, h4 + 6, 6);
+            btc_lmp_init(&lmp, &lmp_ops, own, "rvuos speaker", "0000");
+            btc_lmp_start(&lmp, peer, BTC_LMP_GOAL_CONNECT);
+            lmp_on = true;
         } else {
             repage = true;
         }
@@ -484,10 +578,29 @@ static void op_hci(void *ctx, const uint8_t *h4, uint16_t len)
         return;
     }
     if (len >= 13 && h4[0] == 0x04 && h4[1] == 0xff && h4[7] == BR_VSEVT_LMP_RX) {
-        drv_say("brinq: LMP in, %u bytes: op %u, %02x %02x %02x %02x %02x %02x\n", h4[10], h4[11] >> 1, h4[11],
-                len > 12 ? h4[12] : 0, len > 13 ? h4[13] : 0, len > 14 ? h4[14] : 0, len > 15 ? h4[15] : 0,
-                len > 16 ? h4[16] : 0);
+        drv_say("brinq: LMP in op %u, %u bytes: %02x %02x %02x %02x\n", h4[11] >> 1, h4[10], len > 12 ? h4[12] : 0,
+                len > 13 ? h4[13] : 0, len > 14 ? h4[14] : 0, len > 15 ? h4[15] : 0);
+        if (lmp_on) {
+            btc_lmp_on_pdu(&lmp, h4 + 11, h4[10]);
+        }
         return;
+    }
+    if (len >= 11 && h4[0] == 0x04 && h4[1] == 0xff && h4[7] == BR_VSEVT_ENC_STATE) {
+        drv_say("brinq: encryption status %02x, %s\n", h4[10], len > 11 && h4[11] ? "on" : "off");
+        if (lmp_on) {
+            btc_lmp_on_encryption_state(&lmp, h4[10], len > 11 && h4[11]);
+        }
+        return;
+    }
+    if (len >= 6 && h4[0] == 0x04 && h4[1] == 0x0e && h4[4] == 0x31 && h4[5] == 0xfc) {
+        if (len > 6 && h4[6] != 0) {
+            drv_say("brinq: vendor command refused: %02x\n", h4[6]);
+        }
+        return;
+    }
+    if (len >= 4 && h4[0] == 0x04 && h4[1] == 0x05) {
+        lmp_on = false;
+        repage = true;
     }
     drv_say("brinq: HCI %02x %02x, %u bytes: %02x %02x %02x %02x %02x %02x\n", len > 0 ? h4[0] : 0,
             len > 1 ? h4[1] : 0, len, len > 3 ? h4[3] : 0, len > 4 ? h4[4] : 0, len > 5 ? h4[5] : 0,
@@ -590,7 +703,7 @@ void drv_run(struct drv *d, struct self *own)
         drv_say("brinq: inquiry %s\n", br_engine_hci_from_host(engine, inquiry, sizeof(inquiry)) ? "taken" : "refused");
     }
 
-    uint64_t told = osi_now_us();
+    uint64_t told = osi_now_us(), lmp_tick = told;
     for (;;) {
         child_answer(&d->c);
         if (d->leave) {
@@ -603,6 +716,10 @@ void drv_run(struct drv *d, struct self *own)
             const uint8_t again[] = { 0x01, 0x05, 0x04, 0x0d, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0],
                                       0x18, 0xcc, 0x01, 0x00, 0x00, 0x00, 0x00 };
             br_engine_hci_from_host(engine, again, sizeof(again));
+        }
+        if (lmp_on && osi_now_us() - lmp_tick >= 500000u) {
+            lmp_tick = osi_now_us();
+            btc_lmp_on_tick(&lmp);
         }
         if (timer_armed && before(timer_at) <= 0) {
             timer_armed = false;
