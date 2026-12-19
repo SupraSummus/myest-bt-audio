@@ -21,11 +21,18 @@ and which decisions are still open.
 
 ## Status
 
-Nothing runs yet.
+No audio yet.
 rvuos has no ESP32-C3 board,
 and the ESP32-C3 has Bluetooth Low Energy only,
 so the usual Bluetooth speaker profile, A2DP, is out of reach;
 `DESIGN.md`, "Open decisions", lists the ways forward.
+
+Meanwhile the work runs on an ESP32-C6 under rvuos,
+with the radio's driver in `radio/`:
+`make radio PROG=name RADIO_CONFIG=file` writes a program of `radio/esp32c6/prog/` into the board and runs it,
+see `Makefile` and `DESIGN.md`, "Where the code lives".
+The first, `bleadv`, drives the BLE packet engine directly,
+which ends its packets but is not yet heard.
 
 ## Conventions
 

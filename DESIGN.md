@@ -201,12 +201,41 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
      which rvuos grants with `PSRAM=1`;
    - a radio rvuos has come less far with:
      its PHY still starts through Espressif's `libphy.a`, and rvuos has not brought its BLE baseband up.
-3. **Where the speaker's programs live.**
-   A board port belongs in rvuos itself.
-   The speaker's programs could live here,
-   if rvuos's build learns to take programs from outside its tree,
-   or in rvuos's `user/`, as its other applications do.
-4. **The amplifier and the speaker.**
+3. **The amplifier and the speaker.**
+
+## Where the code lives
+
+rvuos is the operating system and nothing more:
+its kernel, its libraries and its build, at the commit `README.md` names.
+Everything of the speaker lives in this repository,
+the radio's driver included, since the radio is part of the speaker.
+
+- `radio/esp32c6/` is rvuos's ESP32-C6 radio driver, copied from rvuos's `user/radio/esp32c6/`,
+  so that it changes with the speaker; `radio/README.md` says from which commit.
+- The build is rvuos's own, run from its checkout, `../rvuos` by default, by this repository's `Makefile`.
+  `rvuos.mk` includes rvuos's `Makefile` and gives the driver here the include paths rvuos gives its own `user/`,
+  and `RADIO_ESP` points rvuos's radio rules at the copy.
+  rvuos itself is not changed.
+- A board port, as the C3's would be, still belongs in rvuos.
+
+No ESP-IDF: the speaker takes no SDK, and needs clang, lld, the LLVM tools, Python and esptool, as rvuos does.
+rvuos still links part of Espressif's `libphy.a`, which its `tools/esp-fetch.py` fetches, about 225 KB, outside the tree.
+So the way of esp32-p4-c6-le-audio, see "Prior work", is closed here:
+its Basic Rate hands packets to Espressif's controller, which only runs under ESP-IDF.
+Its portable `br_ll/` still applies; what sends and receives on the radio is to be written on the BT MAC's packet engine, btmac,
+which rvuos knows only from Espressif's RF test firmware, see `radio/esp32c6/hw/btbb.md`.
+
+## Testing
+
+Development runs on an ESP32-C6FH4, revision v0.2, with 4 MB of embedded flash,
+on its own USB Serial/JTAG (esptool's `chip-id`, 2026-12-19).
+rvuos's demo passes on it (`make BOARD=esp32c6 test`, 2026-12-19).
+
+The other side of the air is the development PC's adapter,
+an Intel 8087:0026, dual mode, under BlueZ 5.88.
+`bluetoothctl` scans for BLE as an ordinary user,
+and BlueZ offers A2DP's sink and source,
+so the PC can be the speaker's phone and, later, the source's speaker.
 
 ## Bluetooth Classic on a BLE radio
 
