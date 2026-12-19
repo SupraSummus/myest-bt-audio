@@ -153,12 +153,15 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
      It needs a source that broadcasts,
      and a BLE 5.2 isochronous receive.
      The C3 is sold as BLE 5.0, which has no isochronous channels,
-     so this rests on whether a link layer of our own can keep their timing on the C3's radio;
-     unconfirmed.
+     yet esp32c3-iso receives Auracast on a C3 and plays it through I2S,
+     see "Prior work" below,
+     so the C3's radio can do it.
    - LE Audio unicast:
      the phone connects and streams over a connected isochronous stream.
      It needs the whole LE Audio host stack beside LC3,
-     and the same unconfirmed isochronous support.
+     and connected isochronous streams,
+     which esp32-p4-c6-le-audio runs on the C6 as a central, see "Prior work" below;
+     a speaker is their peripheral, which no project found runs on silicon.
    - A protocol of our own over BLE,
      with a sender of our own on a computer or a phone.
      PCM at 44.1 kHz, 16 bits, stereo is 1411 kbit/s,
@@ -179,11 +182,11 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
    For a speaker on rvuos it is still ahead of the C3:
    - rvuos runs on it already (`make BOARD=esp32c6`), while the C3 needs a port;
    - rvuos drives its PHY and BLE baseband with code of its own
-     (rvuos's `user/radio/esp32c6/`), while the C3's radio is unknown;
+     (rvuos's `user/radio/esp32c6/`), while on the C3 that is for esp-open-radio's work to teach, see "Prior work" below;
    - its core is RV32IMAC, which rvuos builds for;
    - its 512 KiB of SRAM lie at one address;
    - Espressif lists it as Bluetooth LE 5.3 certified, against the C3's 5.0.
-     Whether a link layer of our own keeps isochronous timing on its radio is unconfirmed all the same.
+     esp32-p4-c6-le-audio runs connected isochronous streams on it, see "Prior work" below.
    Boards with a C6 and a built-in 0.42" OLED are rarer;
    a display can be wired over I2C instead.
 
@@ -242,7 +245,57 @@ and a host: L2CAP, SDP, AVDTP, A2DP and an SBC decoder.
 The host is well described by the specification;
 the controller is the harder part, as it has to work with phones that are strict about timing.
 
-### Prior work: esp32-p4-c6-le-audio
+## Prior work
+
+What others have done on these radios, as of 2026-12-19, from each project's own README and documents.
+None of the claims is checked here.
+No project found makes a BLE-only chip an A2DP sink.
+
+### esp32c3-iso
+
+[jankawulok/esp32c3-iso](https://github.com/jankawulok/esp32c3-iso), Apache-2.0, last change 2026-12-10,
+receives Auracast on an ESP32-C3 and plays it through I2S:
+
+- It extends Espressif's controller, hooked under ESP-IDF v6.1,
+  to receive unencrypted broadcast isochronous streams on the 2M PHY,
+  one or two at a 10 ms interval, LC3 at 16 to 48 kHz.
+- Its `auracast_speaker` example takes a phone's choice of broadcast over LE Audio's GATT services (BASS, PACS, VCS)
+  and drops the phone's connection while it plays.
+- It reports playback on silicon for one stream and for two in stereo,
+  and the phone's side tried in an emulator only;
+  its last commit calls its dropouts reduced, not fixed.
+- Its default wiring to a DAC is WS GPIO1, BCLK GPIO2, DATA GPIO3.
+
+### esp-open-radio
+
+[simantic-dev/esp-open-radio](https://github.com/simantic-dev/esp-open-radio), MIT, last change 2026-12-17,
+is an open BLE controller for the ESP32-C3 that drives the radio's registers itself:
+
+- It works as a peripheral, with connections, pairing and encryption, against a Mac and an iPhone,
+  and as a central for one link.
+- It has no 2M PHY, no extended or periodic advertising and no isochronous channels.
+- It still calibrates the radio through Espressif's `libphy`.
+- It writes down what it measured of the C3's BLE registers,
+  which is what a port of rvuos to the C3 would need of the radio.
+
+### tab5-a2dp
+
+[ProgrammingAce/tab5-a2dp](https://github.com/ProgrammingAce/tab5-a2dp), last change 2026-11-13,
+is the first project to send A2DP over Basic Rate from an ESP32-C6,
+from the Direct Test Mode's framing,
+with Wi-Fi and BLE off while it does.
+It carries no license, so its code is not ours to use.
+
+### Others
+
+- [sskoog/ble_audio](https://github.com/sskoog/ble_audio) tried Auracast on the C6 and the S3 with Espressif's controller,
+  and moved to LC3 over Wi-Fi broadcast, ESP-NOW, to speakers of its own.
+- [ermacv/open-esp-radio](https://github.com/ermacv/open-esp-radio) runs Wi-Fi on the ESP32-S31 without Espressif's binaries;
+  of BLE it has register facts only.
+- [ESPwn32](https://www.s3.eurecom.fr/docs/woot23_cayre.pdf), Cayre, WOOT 2023,
+  takes apart the BLE hardware and software of ESP32 chips.
+
+### esp32-p4-c6-le-audio
 
 [ernimen7/esp32-p4-c6-le-audio](https://github.com/ernimen7/esp32-p4-c6-le-audio), MIT, release 0.2.1 of 2026-11-16,
 sends audio from an ESP32-P4 through the ESP32-C6 of an M5Stack Tab5
