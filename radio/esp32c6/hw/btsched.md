@@ -96,3 +96,13 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
   none late, and one FHS came back whole, its header's HEC right, from a Classic device nearby, cc:15:31:09:73:4b.
   The link layer's clock moved 10011 in 10006 us of the system's: it counts microseconds.
   The PC, discoverable, was not heard in that run.
+- **A Basic Rate connection to the PC was made** (`prog/brinq.c`, `page=68:54:5a:ef:b7:07`):
+  the engine pages the PC's Intel adapter, the PC answers with its ID, takes the FHS,
+  and the link comes up: HCI Connection Complete with status 0, the engine connected for the rest of the run,
+  the PC's packets received on our access code with their headers' HEC right, 1142 of 1142 in one run.
+  It took a page or four, each 5.5 s; the pages that failed got ID answers and lost the FHS's handshake.
+  What made it: a TX and the RX after it chained in hardware through item word 0's low 20 bits,
+  as the scheduler runs the next item by itself;
+  an RX read as soon as the bytes after the access address appear, 50 us later for an ID, 380 us for any other;
+  and items starting 150 us before their air time, where 60 and 0 hear nothing.
+  The PC sent no packet with a CRC over 23 s of link: no LMP came, and none went, as this program runs no LMP.

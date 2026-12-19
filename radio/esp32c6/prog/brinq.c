@@ -9,7 +9,8 @@
  * The engine's HCI events come here and are told; the program's own HCI command starts the inquiry.
  *
  * Keys: lead= the us an item starts before its air time, 150 by default;
- * inq= the inquiry's length in units of 1.28 s, 8 by default.
+ * inq= the inquiry's length in units of 1.28 s, 8 by default;
+ * page= a device's address, aa:bb:cc:dd:ee:ff, to page instead of the inquiry, which needs it connectable alone.
  * Run it with make radio PROG=brinq RADIO_CONFIG=file while the PC is discoverable: bluetoothctl discoverable on.
  */
 
@@ -66,18 +67,26 @@ struct slot {
     uint32_t start; /* the item's start, the link layer's clock */
     uint32_t end;
     uint32_t anchor;
+    struct slot *chain; /* the RX of a TX+RX pair, which the scheduler runs after it through item word 0 */
+    bool id_only;       /* an RX that waits for an ID packet */
 } __attribute__((aligned(8)));
 
 static struct slot slots[SLOTS];
 static struct slot *running;
+static bool chain_pairs = true; /* chain= */
+static struct slot *last_queued;  /* the slot queue_tx or queue_rx filled last */
 static uint8_t engine_mem[20480] __attribute__((aligned(8)));
 static br_engine_t *engine;
 static uint32_t lead_us = 150u;
+static uint32_t id_min_us = 500u; /* the shortest window for an ID packet, id= */
+static uint32_t early_us = 50u;
+static uint32_t rx_early_us = 50u;
+static uint32_t conn_wait_us = 380u; /* the same for any other packet: its header and a short payload, connwait= */   /* after the bytes past an access address appear, before the buffer is read */
 static bool timer_armed;
 static uint32_t timer_at;
 static int up;
 static struct {
-    uint32_t tx_done, rx_done, rx_sync, skipped, late, busy;
+    uint32_t tx_done, rx_done, rx_sync, skipped, late, busy, conn_told;
 } st;
 
 void drv_radio_off(void)
@@ -250,7 +259,9 @@ static int queue_tx(const br_radio_tx_req_t *r)
     s->sch[7] = 0x000f0001u;
     s->tag = r->slot_tag;
     s->anchor = r->anchor_us;
+    s->chain = 0;
     s->state = PENDING;
+    last_queued = s;
     return 0;
 }
 
@@ -260,18 +271,22 @@ static int queue_rx(const br_radio_rx_req_t *r)
     if (!s) {
         return -1;
     }
-    uint32_t air = r->anchor_us - 100u; /* open early, as br_c6_radio.c's BR_RX_EARLY_US */
+    uint32_t air = r->anchor_us - rx_early_us; /* open early, as br_c6_radio.c's BR_RX_EARLY_US, rxearly= */
     uint32_t start = air - lead_us;
-    uint32_t dur = r->max_duration_us > 500u ? r->max_duration_us : 500u;
+    uint32_t floor = r->id_only ? id_min_us : 500u;
+    uint32_t dur = r->max_duration_us > floor ? r->max_duration_us : floor;
     uint32_t end = r->anchor_us + dur;
     common(s, r->access_addr, false, r->chan_1mhz, start, end);
     memset(s->rx_buf, 0, sizeof(s->rx_buf));
     *(uint32_t *)(s->rx_buf + 12) = 0x00ffffffu;
     uint32_t search = end - start + 32u;
     s->sch[7] = (0x000fu << 16) | (search > 0xffffu ? 0xffffu : search);
+    s->id_only = r->id_only;
     s->tag = r->slot_tag;
     s->anchor = r->anchor_us;
+    s->chain = 0;
     s->state = PENDING;
+    last_queued = s;
     return 0;
 }
 
@@ -293,6 +308,13 @@ static void rx_report(struct slot *s, bool skipped)
         ind.raw_payload = copy;
         ind.raw_len = ind.rx_len;
         st.rx_sync++;
+        if (br_engine_get_state(engine) >= BR_STATE_NEW_CONN_POLL && st.conn_told++ < 16u) {
+            drv_say("brinq: conn rx ch %u, %d us from the anchor, rssi %d, aa %08x, hdr %02x len %u: %02x %02x %02x %02x "
+                    "%02x %02x %02x %02x\n",
+                    s->chan, (int)(ind.rx_timestamp_us - s->anchor), ind.rssi_dbm, (unsigned)s->ls[12], ind.rx_hdr,
+                    ind.rx_len, s->rx_buf[30], s->rx_buf[31], s->rx_buf[32], s->rx_buf[33], s->rx_buf[34],
+                    s->rx_buf[35], s->rx_buf[36], s->rx_buf[37]);
+        }
     }
     st.rx_done++;
     s->state = FREE;
@@ -310,17 +332,40 @@ static void finish(struct slot *s, bool skipped)
     }
 }
 
+static uint32_t pending_count(void)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < SLOTS; i++) {
+        n += slots[i].state == PENDING;
+    }
+    return n;
+}
+
 /* The scheduler's turn: the running item collected once its end has passed, the next handed over. */
 static void service(void)
 {
     if (running) {
-        if (before(running->end + SETTLE_US) > 0) {
+        /*
+         * Ended: its end has passed, or, for an RX, the bytes after the access address have come, so that an ID's
+         * answer is acted on in time; the scheduler's bit 3 of 0x600a130c does not say an RX item has ended.
+         */
+        bool caught = !running->is_tx && *(volatile uint32_t *)(running->rx_buf + 28) != 0u;
+        if (!caught && before(running->end + (running->is_tx ? 0u : SETTLE_US)) > 0) {
             return;
+        }
+        if (caught) {
+            ets_delay_us(running->id_only ? early_us : conn_wait_us);
         }
         struct slot *s = running;
         running = 0;
-        if (REG(CUR_ITEM) & 0x80000000u) {
+        if (!s->chain && (REG(CUR_ITEM) & 0x80000000u)) {
             REG(PHY_STOP) = 1;
+        }
+        if (s->chain) {
+            running = s->chain; /* already the scheduler's, after the TX */
+            s->chain = 0;
+            finish(s, false);
+            return;
         }
         REG(INT_CLR) = 0xffffffffu;
         REG(INT1_CLR) = 0xffffffffu;
@@ -338,11 +383,26 @@ static void service(void)
     }
     if (before(next->start) < (int32_t)MIN_AHEAD_US) {
         st.late++;
+        if (next->chain) {
+            struct slot *r = next->chain;
+            next->chain = 0;
+            finish(next, true);
+            finish(r, true);
+            return;
+        }
+        if (st.late <= 8u) {
+            drv_say("brinq: late %s ch %u by %d us, anchor %x, %u pending\n", next->is_tx ? "tx" : "rx", next->chan,
+                    (int)-before(next->start), (unsigned)next->anchor, (unsigned)pending_count());
+        }
         finish(next, true);
         return;
     }
     next->state = RUNNING;
     running = next;
+    if (next->chain) {
+        next->chain->state = RUNNING;
+        next->sch[0] = 0x00100000u | OFFSET(next->chain->sch);
+    }
     REG(INT_CLR) = 0xffffffffu;
     REG(INT1_CLR) = 0xffffffffu;
     REG(PHY_STOP) = 1;
@@ -370,7 +430,14 @@ static int op_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_re
     if (queue_tx(tx) != 0) {
         return -1;
     }
-    return queue_rx(rx);
+    struct slot *t = last_queued;
+    if (queue_rx(rx) != 0) {
+        return -1;
+    }
+    if (chain_pairs) {
+        t->chain = last_queued;
+    }
+    return 0;
 }
 
 static void op_cancel(void *ctx)
@@ -397,13 +464,29 @@ static void op_gauss(void *ctx, bool enable)
     (void)enable;
 }
 
+static bool repage;      /* the last page failed: page again */
+static uint32_t pages, conns;
+
 static void op_hci(void *ctx, const uint8_t *h4, uint16_t len)
 {
     (void)ctx;
+    if (len >= 4 && h4[0] == 0x04 && h4[1] == 0x03) {
+        if (h4[3] == 0) {
+            conns++;
+        } else {
+            repage = true;
+        }
+    }
     if (len >= 3 && h4[0] == 0x04 && (h4[1] == 0x02 || h4[1] == 0x22 || h4[1] == 0x2f) && len >= 10) {
         const uint8_t *a = h4 + 4;
         drv_say("brinq: inquiry result %02x:%02x:%02x:%02x:%02x:%02x (event %02x)\n", a[5], a[4], a[3], a[2], a[1],
                 a[0], h4[1]);
+        return;
+    }
+    if (len >= 13 && h4[0] == 0x04 && h4[1] == 0xff && h4[7] == BR_VSEVT_LMP_RX) {
+        drv_say("brinq: LMP in, %u bytes: op %u, %02x %02x %02x %02x %02x %02x\n", h4[10], h4[11] >> 1, h4[11],
+                len > 12 ? h4[12] : 0, len > 13 ? h4[13] : 0, len > 14 ? h4[14] : 0, len > 15 ? h4[15] : 0,
+                len > 16 ? h4[16] : 0);
         return;
     }
     drv_say("brinq: HCI %02x %02x, %u bytes: %02x %02x %02x %02x %02x %02x\n", len > 0 ? h4[0] : 0,
@@ -468,6 +551,11 @@ void drv_run(struct drv *d, struct self *own)
 {
     (void)own;
     lead_us = config_number(d->conf, d->conf_len, "lead", 150);
+    id_min_us = config_number(d->conf, d->conf_len, "id", 500);
+    early_us = config_number(d->conf, d->conf_len, "early", 50);
+    chain_pairs = config_number(d->conf, d->conf_len, "chain", 1) != 0u;
+    rx_early_us = config_number(d->conf, d->conf_len, "rxearly", 50);
+    conn_wait_us = config_number(d->conf, d->conf_len, "connwait", 380);
     uint32_t inq = config_number(d->conf, d->conf_len, "inq", 8);
 
     radio_up();
@@ -481,11 +569,26 @@ void drv_run(struct drv *d, struct self *own)
     engine = br_engine_init(engine_mem, sizeof(engine_mem), &ops, d->mac);
     drv_must("the engine's init", engine ? ESP_OK : ESP_FAIL);
     child_report(&d->c, DRV_LISTENING);
+    uint8_t own_addr[6];
+    br_engine_get_bdaddr(engine, own_addr);
+    drv_say("brinq: our BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x\n", own_addr[5], own_addr[4], own_addr[3], own_addr[2],
+            own_addr[1], own_addr[0]);
 
     const uint8_t reset[] = { 0x01, 0x03, 0x0c, 0x00 };
     br_engine_hci_from_host(engine, reset, sizeof(reset));
-    const uint8_t inquiry[] = { 0x01, 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, (uint8_t)inq, 0x00 };
-    drv_say("brinq: inquiry %s\n", br_engine_hci_from_host(engine, inquiry, sizeof(inquiry)) ? "taken" : "refused");
+    uint8_t peer[6];
+    bool paging = config_mac(d->conf, d->conf_len, "page", peer);
+    if (paging) {
+        pages++;
+        /* HCI_Create_Connection: the address lowest byte first, DM1 and DH1, R1, no clock offset, no role switch. */
+        const uint8_t page[] = { 0x01, 0x05, 0x04, 0x0d, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0],
+                                 0x18, 0xcc, 0x01, 0x00, 0x00, 0x00, 0x00 };
+        drv_say("brinq: page of %02x:%02x:%02x:%02x:%02x:%02x %s\n", peer[0], peer[1], peer[2], peer[3], peer[4],
+                peer[5], br_engine_hci_from_host(engine, page, sizeof(page)) ? "taken" : "refused");
+    } else {
+        const uint8_t inquiry[] = { 0x01, 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, (uint8_t)inq, 0x00 };
+        drv_say("brinq: inquiry %s\n", br_engine_hci_from_host(engine, inquiry, sizeof(inquiry)) ? "taken" : "refused");
+    }
 
     uint64_t told = osi_now_us();
     for (;;) {
@@ -494,6 +597,13 @@ void drv_run(struct drv *d, struct self *own)
             break;
         }
         service();
+        if (paging && repage && br_engine_get_state(engine) == BR_STATE_IDLE) {
+            repage = false;
+            pages++;
+            const uint8_t again[] = { 0x01, 0x05, 0x04, 0x0d, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0],
+                                      0x18, 0xcc, 0x01, 0x00, 0x00, 0x00, 0x00 };
+            br_engine_hci_from_host(engine, again, sizeof(again));
+        }
         if (timer_armed && before(timer_at) <= 0) {
             timer_armed = false;
             br_engine_on_timer(engine);
@@ -502,8 +612,19 @@ void drv_run(struct drv *d, struct self *own)
             told = osi_now_us();
             br_diag_stats_t ds;
             br_engine_get_stats(engine, &ds);
-            drv_say("brinq: state %u; tx %u rx %u sync %u late %u busy %u; engine tx %u rx %u sync %u hec %u/%u\n",
-                    (unsigned)br_engine_get_state(engine), (unsigned)st.tx_done, (unsigned)st.rx_done,
+            if (br_engine_get_state(engine) == BR_STATE_CONNECTED) {
+                drv_say("brinq: link: crc %u/%u, lmp in %u out %u, acks %u naks %u\n", (unsigned)ds.rx_crc_ok,
+                        (unsigned)ds.rx_crc_err, (unsigned)ds.lmp_rx_cnt, (unsigned)ds.lmp_tx_cnt, (unsigned)ds.tx_acks,
+                        (unsigned)ds.tx_naks);
+            }
+            br_page_progress_t pp;
+            br_engine_get_page_progress(engine, &pp);
+            if (pp.id_answers) {
+                drv_say("brinq: page: id answers %u, fhs queued %u, fhs taken %u, polls %u\n", pp.id_answers,
+                        pp.fhs_tx, pp.fhs_acks, pp.polls_tx);
+            }
+            drv_say("brinq: pages %u connections %u; state %u; tx %u rx %u sync %u late %u busy %u; engine tx %u rx %u sync %u hec %u/%u\n",
+                    (unsigned)pages, (unsigned)conns, (unsigned)br_engine_get_state(engine), (unsigned)st.tx_done, (unsigned)st.rx_done,
                     (unsigned)st.rx_sync, (unsigned)st.late, (unsigned)st.busy, (unsigned)ds.slots_tx,
                     (unsigned)ds.slots_rx, (unsigned)ds.rx_sync_ok, (unsigned)ds.rx_hec_ok,
                     (unsigned)ds.rx_hec_err);

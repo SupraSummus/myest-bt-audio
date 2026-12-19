@@ -1,5 +1,9 @@
 # The speaker's radio driver
 
+`br_ll/` is the portable Basic Rate engine of esp32-p4-c6-le-audio,
+https://github.com/ernimen7/esp32-p4-c6-le-audio, commit `0fafdd428ea26f8bb700d67d72e2dcf12241f4c5`,
+under its MIT license, which `br_ll/LICENSE` keeps; `br_ll/shim/` is this repository's.
+
 `esp32c6/` is the ESP32-C6's radio driver of rvuos,
 copied from rvuos's `user/radio/esp32c6/` at commit `470679edb7f7ea72746eda405f1c3db1c77f2192`,
 under rvuos's MIT license, which `LICENSE` here repeats.
