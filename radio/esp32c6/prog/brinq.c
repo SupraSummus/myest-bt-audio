@@ -1,0 +1,514 @@
+/*
+ * Basic Rate on the BLE scheduler: br_ll's engine, radio/br_ll/, driven through items as prog/blesched.c sends them,
+ * and an inquiry run on it, its results told; see DESIGN.md, "Basic Rate on the ESP32-C6's scheduler".
+ *
+ * The engine asks for TX and RX items at microseconds of the link layer's clock, on the 1 MHz grid,
+ * with the 32 low bits of a sync word as the access address; this file builds each as an item,
+ * hands it to the scheduler when the one before has ended, and gives the engine what came back:
+ * a TX's end, an RX's buffer once its end has passed, as br_c6_radio.c collects them.
+ * The engine's HCI events come here and are told; the program's own HCI command starts the inquiry.
+ *
+ * Keys: lead= the us an item starts before its air time, 150 by default;
+ * inq= the inquiry's length in units of 1.28 s, 8 by default.
+ * Run it with make radio PROG=brinq RADIO_CONFIG=file while the PC is discoverable: bluetoothctl discoverable on.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "br_engine.h"
+#include "btbb.h"
+#include "devices.h"
+#include "drv.h"
+#include "lib/libc.h"
+#include "osi.h"
+#include "rvuos.h"
+#include "wifi/conf.h"
+
+DRV_PROGRAM("Basic Rate's inquiry", DRV_NEED_RNG);
+
+#define REG(addr) (*(volatile uint32_t *)(addr))
+
+#define MODEM_SYSCON_CLK_CONF  (MODEM_SYSCON_BASE + 0x04u)
+#define MODEM_SYSCON_RST_CONF  (MODEM_SYSCON_BASE + 0x10u)
+#define MODEM_SYSCON_CLK_CONF1 (MODEM_SYSCON_BASE + 0x14u)
+#define MODEM_LPCON_CLK_CONF   (MODEM_LPCON_BASE + 0x18u)
+
+#define SCHED_START 0x600a1028u
+#define PHY_STOP    0x600a102cu
+#define INT_ENA     0x600a1304u
+#define INT_CLR     0x600a1308u
+#define INT_ST      0x600a130cu
+#define INT1_ENA    0x600a1314u
+#define INT1_CLR    0x600a1318u
+#define FIRST_ITEM  0x600a18fcu
+#define CUR_ITEM    0x600a1900u
+#define LL_CLOCK    0x600a1924u
+#define OFFSET(p)   ((uint32_t)(uintptr_t)(p) & 0x000fffffu)
+
+#define SLOTS        8u
+#define SETTLE_US    40u  /* past an item's end before its buffer is read, br_c6_radio.c's BR_RX_SETTLE_US */
+#define MIN_AHEAD_US 30u  /* an item handed over later than this before its start is given up as skipped */
+
+enum { FREE = 0, PENDING, RUNNING };
+
+struct slot {
+    uint32_t sch[18];
+    uint32_t ls[30];
+    uint8_t tx_hdr[16];
+    uint8_t rx_hdr[16];
+    uint8_t tx_buf[288];
+    uint8_t rx_buf[304];
+    uint8_t state;
+    bool is_tx;
+    uint8_t chan;
+    uint32_t tag;
+    uint32_t start; /* the item's start, the link layer's clock */
+    uint32_t end;
+    uint32_t anchor;
+} __attribute__((aligned(8)));
+
+static struct slot slots[SLOTS];
+static struct slot *running;
+static uint8_t engine_mem[20480] __attribute__((aligned(8)));
+static br_engine_t *engine;
+static uint32_t lead_us = 150u;
+static bool timer_armed;
+static uint32_t timer_at;
+static int up;
+static struct {
+    uint32_t tx_done, rx_done, rx_sync, skipped, late, busy;
+} st;
+
+void drv_radio_off(void)
+{
+    if (up) {
+        up = 0;
+        REG(PHY_STOP) = 1;
+        drv_phy_off();
+    }
+}
+
+static uint32_t now(void)
+{
+    return REG(LL_CLOCK);
+}
+
+static int32_t before(uint32_t t)
+{
+    return (int32_t)(t - now());
+}
+
+/* ---- the radio's bring-up, as prog/blesched.c's ---- */
+
+static void field(uint32_t addr, uint32_t clear, uint32_t set)
+{
+    REG(addr) = (REG(addr) & ~clear) | set;
+}
+
+static uint8_t scratch[128] __attribute__((aligned(8)));
+
+static void radio_up(void)
+{
+    REG(MODEM_SYSCON_CLK_CONF) |= (1u << 22) | (0x1fu << 25) | (1u << 30);
+    REG(MODEM_SYSCON_CLK_CONF1) |= (1u << 17) | (1u << 18);
+    REG(MODEM_LPCON_CLK_CONF) |= 1u << 1;
+    REG(MODEM_SYSCON_RST_CONF) |= (1u << 15) | (1u << 16) | (1u << 30);
+    REG(MODEM_SYSCON_RST_CONF) &= ~((1u << 15) | (1u << 16) | (1u << 30));
+    drv_wifi_clock_enable();
+    drv_phy_on();
+    btbb_init();
+    up = 1;
+    REG(0x600a1ff0u) = 0;
+    REG(0x600a1ff0u) = 1;
+    REG(INT_ENA) &= 0x20000u;
+    REG(INT_CLR) = 0xffffffffu;
+    REG(0x600a1538u) = 0x65bu;
+    REG(0x600a1844u) = 0x40800000u;
+    REG(0x600a18a4u) = 0x02020202u;
+    REG(0x600a18a8u) = 0x02020202u;
+    REG(0x600a18a0u) = (uint32_t)(uintptr_t)scratch;
+    REG(0x600a18acu) = 0x00ff0002u;
+    REG(0x600a185cu) = 8;
+    field(0x600a1654u, 0x00007f00u, 0x00008100u);
+    field(0x600a1654u, 0x007f0000u, 0x00b20000u);
+    REG(0x600a1134u) = 0;
+    REG(0x600a8810u) = 0x20000u;
+    REG(0x600a9400u) = 0x408u;
+    field(0x600a9400u, 0x000ff000u, 0x00080000u);
+    REG(0x600a1800u) = 0x80000000u;
+    REG(0x600a1940u) = 0x3e8u;
+    static const uint32_t words[] = { 0x600a1950u, 0x600a1954u, 0x600a195cu, 0x600a1958u };
+    static const uint32_t bytes[4][4] = { { 0x04, 0x03, 0x44, 0 }, { 0x04, 0x04, 0x0f, 0x0a },
+                                          { 0x04, 0x03, 0x04, 0x04 }, { 0x04, 0x03, 0x04, 0x04 } };
+    for (uint32_t w = 0; w < 4; w++) {
+        for (uint32_t b = 0; b < 4; b++) {
+            if (w == 0 && b == 3) {
+                continue;
+            }
+            field(words[w], 0xffu << (8u * b), bytes[w][b] << (8u * b));
+        }
+    }
+    field(0x600a1858u, 0xffff0000u, 0x000f0000u);
+    field(0x600a194cu, 0x0000000fu, 0x0au);
+    field(0x600a1908u, 0x000000ffu, 0x14u);
+    field(0x600a1908u, 0x0000ff00u, 0x2300u);
+    field(0x600a191cu, 0x000000ffu, 0x01u);
+    REG(0x600a1034u) = 1;
+    REG(0x600a1038u) = 1;
+    field(0x600a1928u, 0x0000000fu, 0x4u);
+    REG(0x600a8808u) = 8;
+    REG(0x600a8830u) = 0x32u;
+    REG(0x600a8834u) = 0xfu;
+    REG(0x600a1b20u) = 0x100u;
+    REG(0x600a1b24u) = 0xfffffu;
+    REG(0x600a1b20u) |= 0x80000000u;
+    REG(0x600a1a0cu) |= 0xc8000u;
+    REG(0x600a1a0cu) |= 0xc8u;
+    REG(0x600a1a08u) |= 0x80000000u;
+    REG(0x600a8808u) = 0x100u;
+    REG(0x600a8858u) = 0x17u;
+    REG(0x600a885cu) = 0x14u;
+    REG(0x600a8804u) = 0x100u;
+    REG(0x600a8818u) = 8;
+    REG(0x600a881cu) = 0x14u;
+    REG(0x600a8804u) = 1;
+    REG(0x600a1030u) = 1; /* the link layer's clock runs from here, see hw/btsched.md */
+}
+
+static void sched_run(void)
+{
+    REG(INT1_ENA) |= 0x8u;
+    REG(INT_ENA) |= 0x200000u | 0x10000000u | 0x8000000u | 0x8000u;
+    REG(INT1_ENA) |= 0x100u | 0x80u;
+    REG(INT_ENA) |= 0x8u;
+    REG(SCHED_START) = 1;
+}
+
+/* ---- items ---- */
+
+static struct slot *take_slot(void)
+{
+    for (uint32_t i = 0; i < SLOTS; i++) {
+        if (slots[i].state == FREE) {
+            return &slots[i];
+        }
+    }
+    st.busy++;
+    return 0;
+}
+
+/* The words every item of a slot shares, br_c6_radio.c's prep_common_ls and its item's. */
+static void common(struct slot *s, uint32_t aa, bool is_tx, uint32_t chan, uint32_t start, uint32_t end)
+{
+    memset(s->sch, 0, sizeof(s->sch));
+    memset(s->ls, 0, sizeof(s->ls));
+    *(uint32_t *)(s->tx_hdr + 8) = OFFSET(s->tx_buf);
+    *(uint32_t *)(s->rx_hdr + 8) = OFFSET(s->rx_buf);
+    s->ls[0] = 0x8ff00000u | OFFSET(s->tx_hdr + 4); /* bit 28 clear: no whitening of the hardware's */
+    s->ls[1] = 11u << 20;
+    s->ls[2] = (0xffu << 20) | OFFSET(s->rx_hdr + 4);
+    s->ls[5] = is_tx ? 0x0c000000u : 0x08000000u;
+    s->ls[9] = 0x555555u;
+    s->ls[10] = 0xffu;
+    s->ls[12] = aa;
+    uint8_t *b = (uint8_t *)s->sch;
+    s->sch[0] = 0x00100000u;
+    b[2] = (uint8_t)((b[2] & ~0x50u) | (is_tx ? 0x10u : 0x40u));
+    s->sch[1] = OFFSET(s->ls);
+    s->sch[4] = 0x00100000u;
+    s->sch[5] = ((chan & 0x7fu) << 8) | 0x7fu;
+    s->sch[6] = 0x18000000u;
+    s->sch[2] = start;
+    s->sch[11] = start;
+    s->sch[12] = end;
+    *(uint16_t *)(b + 32) = 0xfe;
+    b[53] = 5;
+    s->is_tx = is_tx;
+    s->chan = (uint8_t)chan;
+    s->start = start;
+    s->end = end;
+}
+
+static int queue_tx(const br_radio_tx_req_t *r)
+{
+    struct slot *s = take_slot();
+    if (!s) {
+        return -1;
+    }
+    uint32_t air = r->anchor_us - r->lead_us;
+    uint32_t start = air - lead_us;
+    uint32_t end = air + (10u + r->tx_len) * 8u;
+    common(s, r->access_addr, true, r->chan_1mhz, start, end);
+    if (r->crc_preset_set) {
+        s->ls[9] = r->crc_preset & 0x00ffffffu;
+    }
+    s->tx_buf[16] = r->tx_hdr;
+    s->tx_buf[17] = r->tx_len;
+    memcpy(s->tx_buf + 18, r->tx_payload, r->tx_len);
+    *(uint16_t *)s->tx_hdr = (uint16_t)(r->tx_len << 3);
+    s->sch[7] = 0x000f0001u;
+    s->tag = r->slot_tag;
+    s->anchor = r->anchor_us;
+    s->state = PENDING;
+    return 0;
+}
+
+static int queue_rx(const br_radio_rx_req_t *r)
+{
+    struct slot *s = take_slot();
+    if (!s) {
+        return -1;
+    }
+    uint32_t air = r->anchor_us - 100u; /* open early, as br_c6_radio.c's BR_RX_EARLY_US */
+    uint32_t start = air - lead_us;
+    uint32_t dur = r->max_duration_us > 500u ? r->max_duration_us : 500u;
+    uint32_t end = r->anchor_us + dur;
+    common(s, r->access_addr, false, r->chan_1mhz, start, end);
+    memset(s->rx_buf, 0, sizeof(s->rx_buf));
+    *(uint32_t *)(s->rx_buf + 12) = 0x00ffffffu;
+    uint32_t search = end - start + 32u;
+    s->sch[7] = (0x000fu << 16) | (search > 0xffffu ? 0xffffu : search);
+    s->tag = r->slot_tag;
+    s->anchor = r->anchor_us;
+    s->state = PENDING;
+    return 0;
+}
+
+/* The RX slot's buffer to the engine, br_c6_radio.c's recycle callback's report. */
+static void rx_report(struct slot *s, bool skipped)
+{
+    br_radio_rx_ind_t ind;
+    static uint8_t copy[256];
+    memset(&ind, 0, sizeof(ind));
+    ind.skipped = skipped;
+    ind.rssi_dbm = -127;
+    if (!skipped && *(const uint32_t *)(s->rx_buf + 28) != 0u) {
+        ind.sync_matched = true;
+        ind.rssi_dbm = (int8_t)s->rx_buf[15];
+        ind.rx_timestamp_us = *(const uint32_t *)(s->rx_buf + 16);
+        ind.rx_hdr = s->rx_buf[28];
+        ind.rx_len = s->rx_buf[29];
+        memcpy(copy, s->rx_buf + 30, ind.rx_len);
+        ind.raw_payload = copy;
+        ind.raw_len = ind.rx_len;
+        st.rx_sync++;
+    }
+    st.rx_done++;
+    s->state = FREE;
+    br_engine_on_rx_done(engine, s->tag, &ind);
+}
+
+static void finish(struct slot *s, bool skipped)
+{
+    if (s->is_tx) {
+        st.tx_done++;
+        s->state = FREE;
+        br_engine_on_tx_done(engine, s->tag, skipped);
+    } else {
+        rx_report(s, skipped);
+    }
+}
+
+/* The scheduler's turn: the running item collected once its end has passed, the next handed over. */
+static void service(void)
+{
+    if (running) {
+        if (before(running->end + SETTLE_US) > 0) {
+            return;
+        }
+        struct slot *s = running;
+        running = 0;
+        if (REG(CUR_ITEM) & 0x80000000u) {
+            REG(PHY_STOP) = 1;
+        }
+        REG(INT_CLR) = 0xffffffffu;
+        REG(INT1_CLR) = 0xffffffffu;
+        finish(s, false);
+    }
+    struct slot *next = 0;
+    for (uint32_t i = 0; i < SLOTS; i++) {
+        struct slot *s = &slots[i];
+        if (s->state == PENDING && (!next || (int32_t)(s->start - next->start) < 0)) {
+            next = s;
+        }
+    }
+    if (!next) {
+        return;
+    }
+    if (before(next->start) < (int32_t)MIN_AHEAD_US) {
+        st.late++;
+        finish(next, true);
+        return;
+    }
+    next->state = RUNNING;
+    running = next;
+    REG(INT_CLR) = 0xffffffffu;
+    REG(INT1_CLR) = 0xffffffffu;
+    REG(PHY_STOP) = 1;
+    REG(FIRST_ITEM) = OFFSET(next->sch);
+    sched_run();
+}
+
+/* ---- the engine's platform ---- */
+
+static int op_tx(void *ctx, const br_radio_tx_req_t *tx)
+{
+    (void)ctx;
+    return queue_tx(tx);
+}
+
+static int op_rx(void *ctx, const br_radio_rx_req_t *rx)
+{
+    (void)ctx;
+    return queue_rx(rx);
+}
+
+static int op_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx)
+{
+    (void)ctx;
+    if (queue_tx(tx) != 0) {
+        return -1;
+    }
+    return queue_rx(rx);
+}
+
+static void op_cancel(void *ctx)
+{
+    (void)ctx;
+    REG(PHY_STOP) = 1;
+    running = 0;
+    for (uint32_t i = 0; i < SLOTS; i++) {
+        slots[i].state = FREE;
+    }
+}
+
+static void op_caps(void *ctx, br_radio_caps_t *out)
+{
+    (void)ctx;
+    out->sched_lead_us = lead_us + 150u;
+    out->max_pipelined_slots = SLOTS;
+    out->supports_gauss_scale = false;
+}
+
+static void op_gauss(void *ctx, bool enable)
+{
+    (void)ctx;
+    (void)enable;
+}
+
+static void op_hci(void *ctx, const uint8_t *h4, uint16_t len)
+{
+    (void)ctx;
+    if (len >= 3 && h4[0] == 0x04 && (h4[1] == 0x02 || h4[1] == 0x22 || h4[1] == 0x2f) && len >= 10) {
+        const uint8_t *a = h4 + 4;
+        drv_say("brinq: inquiry result %02x:%02x:%02x:%02x:%02x:%02x (event %02x)\n", a[5], a[4], a[3], a[2], a[1],
+                a[0], h4[1]);
+        return;
+    }
+    drv_say("brinq: HCI %02x %02x, %u bytes: %02x %02x %02x %02x %02x %02x\n", len > 0 ? h4[0] : 0,
+            len > 1 ? h4[1] : 0, len, len > 3 ? h4[3] : 0, len > 4 ? h4[4] : 0, len > 5 ? h4[5] : 0,
+            len > 6 ? h4[6] : 0, len > 7 ? h4[7] : 0, len > 8 ? h4[8] : 0);
+}
+
+static uint32_t op_now(void *ctx)
+{
+    (void)ctx;
+    return now();
+}
+
+static void op_random(void *ctx, uint8_t *buf, uint16_t len)
+{
+    (void)ctx;
+    drv_random(buf, len);
+}
+
+static void op_timer_start(void *ctx, uint32_t delay_us)
+{
+    (void)ctx;
+    timer_at = now() + delay_us;
+    timer_armed = true;
+}
+
+static void op_timer_stop(void *ctx)
+{
+    (void)ctx;
+    timer_armed = false;
+}
+
+static void op_log(void *ctx, int level, const char *msg)
+{
+    (void)ctx;
+    drv_say("brinq: engine %d: %s\n", level, msg);
+}
+
+static void op_trace(void *ctx, const br_trace_t *tr)
+{
+    (void)ctx;
+    (void)tr;
+}
+
+static const br_platform_ops_t ops = {
+    .schedule_tx = op_tx,
+    .schedule_rx = op_rx,
+    .schedule_tx_rx = op_tx_rx,
+    .cancel_all = op_cancel,
+    .radio_caps = op_caps,
+    .set_gauss_bt05 = op_gauss,
+    .hci_to_host = op_hci,
+    .now_us = op_now,
+    .random = op_random,
+    .timer_start = op_timer_start,
+    .timer_stop = op_timer_stop,
+    .log = op_log,
+    .trace = op_trace,
+};
+
+void drv_run(struct drv *d, struct self *own)
+{
+    (void)own;
+    lead_us = config_number(d->conf, d->conf_len, "lead", 150);
+    uint32_t inq = config_number(d->conf, d->conf_len, "inq", 8);
+
+    radio_up();
+    uint32_t c0 = now();
+    uint64_t t0 = osi_now_us();
+    ets_delay_us(10000);
+    drv_say("brinq: the link layer's clock moved %u in %u us; the engine takes %u of %u bytes\n",
+            (unsigned)(now() - c0), (unsigned)(osi_now_us() - t0), (unsigned)br_engine_storage_size(),
+            (unsigned)sizeof(engine_mem));
+    drv_must("room for the engine", br_engine_storage_size() <= sizeof(engine_mem) ? ESP_OK : ESP_FAIL);
+    engine = br_engine_init(engine_mem, sizeof(engine_mem), &ops, d->mac);
+    drv_must("the engine's init", engine ? ESP_OK : ESP_FAIL);
+    child_report(&d->c, DRV_LISTENING);
+
+    const uint8_t reset[] = { 0x01, 0x03, 0x0c, 0x00 };
+    br_engine_hci_from_host(engine, reset, sizeof(reset));
+    const uint8_t inquiry[] = { 0x01, 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, (uint8_t)inq, 0x00 };
+    drv_say("brinq: inquiry %s\n", br_engine_hci_from_host(engine, inquiry, sizeof(inquiry)) ? "taken" : "refused");
+
+    uint64_t told = osi_now_us();
+    for (;;) {
+        child_answer(&d->c);
+        if (d->leave) {
+            break;
+        }
+        service();
+        if (timer_armed && before(timer_at) <= 0) {
+            timer_armed = false;
+            br_engine_on_timer(engine);
+        }
+        if (osi_now_us() - told >= 1000000u) {
+            told = osi_now_us();
+            br_diag_stats_t ds;
+            br_engine_get_stats(engine, &ds);
+            drv_say("brinq: state %u; tx %u rx %u sync %u late %u busy %u; engine tx %u rx %u sync %u hec %u/%u\n",
+                    (unsigned)br_engine_get_state(engine), (unsigned)st.tx_done, (unsigned)st.rx_done,
+                    (unsigned)st.rx_sync, (unsigned)st.late, (unsigned)st.busy, (unsigned)ds.slots_tx,
+                    (unsigned)ds.slots_rx, (unsigned)ds.rx_sync_ok, (unsigned)ds.rx_hec_ok,
+                    (unsigned)ds.rx_hec_err);
+        }
+    }
+    drv_radio_off();
+    child_stop(&d->c, DRV_LEFT);
+}

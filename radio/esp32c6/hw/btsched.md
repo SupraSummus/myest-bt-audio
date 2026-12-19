@@ -91,3 +91,8 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
   and a status word at 12 whose high byte moved with the RSSI and whose low byte read 0.
   Item word 7's low half bounds the search for the access address, as br_c6_radio.c says,
   so with 1 us the window catches only a packet starting as it opens.
+- **A Basic Rate inquiry was answered** (`prog/brinq.c`, `run=16`, `inq=8`, `lead=150`):
+  br_ll's engine on these items, one handed over as the one before ended, sent 4097 ID and RX pairs in 10.24 s,
+  none late, and one FHS came back whole, its header's HEC right, from a Classic device nearby, cc:15:31:09:73:4b.
+  The link layer's clock moved 10011 in 10006 us of the system's: it counts microseconds.
+  The PC, discoverable, was not heard in that run.
