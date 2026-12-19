@@ -9,6 +9,8 @@
  * With swwhite=1, the default, the PDU's CRC and whitening are computed here and the hardware's whitening is off,
  * the access address the advertising channels', so that what goes out is right whatever the hardware's own does;
  * with swwhite=0 the hardware whitens, with the channel's index in item word 5's low 7 bits, a hypothesis.
+ * With receive=1 it sends nothing and receives on channel 37 instead, windows of window= ticks, 20000 by default,
+ * with search= in item word 7, 0x000f0001 by default as the DTM's, and tells what the RX buffer caught.
  * lead= is how many us before the item's start it is handed over, 1000 by default.
  *
  * Run it with make radio PROG=blesched RADIO_CONFIG=file from this repository,
@@ -394,7 +396,47 @@ static void build(const uint8_t *mac, uint32_t index, uint32_t start, int swwhit
     b[53] = 5;
 }
 
+/* The RX item of a window on channel index, from start for window ticks, with search in item word 7. */
+static void build_rx(uint32_t index, uint32_t start, uint32_t window, uint32_t search)
+{
+    for (uint32_t i = 0; i < sizeof(ls) / 4u; i++) {
+        ls[i] = 0;
+    }
+    for (uint32_t i = 0; i < sizeof(sch) / 4u; i++) {
+        sch[i] = 0;
+    }
+    for (uint32_t i = 0; i < sizeof(rx_buf); i++) {
+        rx_buf[i] = 0;
+    }
+    *(uint32_t *)(rx_buf + 12) = 0x00ffffffu;
+    *(uint32_t *)(rx_hdr + 8) = OFFSET(rx_buf);
+    *(uint32_t *)(tx_hdr + 8) = OFFSET(tx_buf);
+    ls[0] = 0x9ff00000u | OFFSET(tx_hdr + 4);
+    ls[1] = 11u << 20;
+    ls[2] = (0xffu << 20) | OFFSET(rx_hdr + 4);
+    ls[5] = 0x08000000u;
+    ls[9] = 0x555555u;
+    ls[10] = 0xffu;
+    ls[11] = 0;
+    ls[12] = ADV_AA;
+    uint8_t *b = (uint8_t *)sch;
+    sch[0] = 0x00100000u;
+    b[2] = (uint8_t)((b[2] & ~0x50u) | 0x40u);
+    sch[1] = OFFSET(ls);
+    sch[4] = 0x00100000u;
+    sch[5] = (adv_mhz(index) << 8) | index;
+    sch[6] = 0x18000000u;
+    sch[7] = search;
+    sch[2] = start;
+    sch[11] = start;
+    sch[12] = start + window;
+    *(uint16_t *)(b + 32) = 0xfe;
+    b[53] = 5;
+}
+
 /* One item handed over and waited for; whether it ended. */
+static uint32_t wait_us = 5000u;
+
 static int run_item(void)
 {
     REG(INT_CLR) = 0xffffffffu;
@@ -404,7 +446,7 @@ static int run_item(void)
     sched_run();
     sent++;
     uint32_t at = REG(LL_CLOCK);
-    uint64_t until = osi_now_us() + 5000u;
+    uint64_t until = osi_now_us() + wait_us;
     for (;;) {
         uint32_t st = REG(INT_ST);
         if (st & 0x8u) {
@@ -449,6 +491,45 @@ void drv_run(struct drv *d, struct self *own)
     drv_say("blesched: items at %x, link state %x, TX descriptor %x; whitening %s\n", (unsigned)OFFSET(sch),
             (unsigned)OFFSET(ls), (unsigned)OFFSET(tx_hdr), swwhite ? "here" : "the hardware's");
     child_report(&d->c, DRV_LISTENING);
+
+    if (config_number(d->conf, d->conf_len, "receive", 0) != 0u) {
+        uint32_t window = config_number(d->conf, d->conf_len, "window", 20000);
+        uint32_t search = config_number(d->conf, d->conf_len, "search", 0x000f0001u);
+        uint32_t heard = 0, windows = 0, crc_ok = 0;
+        wait_us = window + 5000u;
+        uint64_t told_rx = osi_now_us();
+        for (;;) {
+            child_answer(&d->c);
+            if (d->leave) {
+                break;
+            }
+            build_rx(37, REG(LL_CLOCK) + lead, window, search);
+            run_item();
+            windows++;
+            uint32_t status = *(uint32_t *)(rx_buf + 12);
+            if (rx_buf[28] != 0 || rx_buf[29] != 0) {
+                heard++;
+                if ((status & 0xffu) == 0u) {
+                    crc_ok++;
+                }
+                if (heard <= 12u) {
+                    drv_say("blesched: rx status %x rssi %d stamp %x hdr %02x len %u: %02x %02x %02x %02x %02x %02x "
+                            "%02x %02x %02x %02x %02x %02x\n",
+                            (unsigned)status, (int)(int8_t)rx_buf[15], (unsigned)*(uint32_t *)(rx_buf + 16), rx_buf[28],
+                            rx_buf[29], rx_buf[30], rx_buf[31], rx_buf[32], rx_buf[33], rx_buf[34], rx_buf[35],
+                            rx_buf[36], rx_buf[37], rx_buf[38], rx_buf[39], rx_buf[40], rx_buf[41]);
+                }
+            }
+            if (osi_now_us() - told_rx >= 1000000u) {
+                told_rx = osi_now_us();
+                drv_say("blesched: rx windows %u heard %u, status low byte 0 in %u; last status %x 130c %x w10 %x\n",
+                        (unsigned)windows, (unsigned)heard, (unsigned)crc_ok, (unsigned)status, (unsigned)last_st,
+                        (unsigned)last_w10);
+            }
+        }
+        drv_radio_off();
+        child_stop(&d->c, DRV_LEFT);
+    }
 
     uint64_t told = osi_now_us(), event = told;
     for (;;) {

@@ -83,3 +83,11 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
   Of these runs a third of the items did not end within 5 ms; which channel's is not yet told.
 - With the whitening done in software and the hardware's off (`swwhite=1`), every item ended and nothing was heard;
   the hardware still appends its own CRC after the payload, so the cause is open.
+- **Advertisements were received** (`receive=1`, `lpdiv=4`): an RX item on channel 37,
+  byte 2 0x40, the link state's word 5 0x08000000 and word 11 0, item word 7 0x000f0001 as the DTM's,
+  ended in about 180 us each, 5431 windows a second, and in 16 of 27154 windows over 5 s the buffer held a whole PDU:
+  the header at byte 28, the length at 29, the payload from 30, the advertisers' own (one a Swift Pair beacon,
+  `1e ff 06 00 01 09`), RSSI from -59 to -68 dBm at byte 15, a time stamp at 16 in the link layer's clock,
+  and a status word at 12 whose high byte moved with the RSSI and whose low byte read 0.
+  Item word 7's low half bounds the search for the access address, as br_c6_radio.c says,
+  so with 1 us the window catches only a packet starting as it opens.
