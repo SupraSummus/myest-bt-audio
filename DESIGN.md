@@ -164,7 +164,8 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
      PCM at 44.1 kHz, 16 bits, stereo is 1411 kbit/s,
      which BLE's 2M PHY does not carry in practice,
      so the stream is compressed.
-   - Basic Rate on a BLE radio, see "Bluetooth Classic on a BLE radio" below.
+   - Basic Rate on a BLE radio, see "Bluetooth Classic on a BLE radio" below,
+     which another project has made play to a speaker from an ESP32-C6.
    - A chip with a BR/EDR controller.
      rvuos runs on the Pico 2 W, an RP2350 with a CYW43439,
      whose Bluetooth is dual mode, BR/EDR and LE,
@@ -240,6 +241,51 @@ a Basic Rate controller written from nothing,
 and a host: L2CAP, SDP, AVDTP, A2DP and an SBC decoder.
 The host is well described by the specification;
 the controller is the harder part, as it has to work with phones that are strict about timing.
+
+### Prior work: esp32-p4-c6-le-audio
+
+[ernimen7/esp32-p4-c6-le-audio](https://github.com/ernimen7/esp32-p4-c6-le-audio), MIT, release 0.2.1 of 2026-11-16,
+sends audio from an ESP32-P4 through the ESP32-C6 of an M5Stack Tab5
+to LE Audio earbuds and, experimentally, to Bluetooth Classic speakers and headphones.
+Its README, CHANGELOG and `docs/bt-classic-soft-br.md` (in Polish) say:
+
+- LE Audio unicast works:
+  a CIS link layer of its own, hooked into Espressif's closed controller,
+  streams LC3 stereo to Galaxy Buds3 Pro, with 0.016 % and 0.07 % of SDUs lost over 15 minutes.
+  The C6's radio carries isochronous traffic; the stock controller only lacks the scheduling.
+- Basic Rate works on the C6's BLE radio, "Soft-BR":
+  inquiry, page, Secure Simple Pairing or a PIN, E0 encryption, SDP, AVDTP and A2DP with SBC at 44.1 kHz,
+  in DH1 and DH3 packets, bitpool 20 to 34,
+  0 of 21 554 media packets lost in 6 minutes,
+  with one speaker and one pair of headphones.
+- How, on the radio:
+  - the synthesizer is calibrated on a 1 MHz grid, and a 1 MHz channel index tunes `2402 + n` MHz;
+  - a raw mode of the scheduler sends and receives with whitening off;
+  - sent packets are built whole in software, the 64-bit sync word inside a BLE payload;
+  - received packets are caught by the 32-bit correlator on the sync word's low half,
+    and the modem takes the length from the sync word's fifth byte, `(LAP >> 6) & 0xFF`,
+    so the project picks its own address to make that byte 46.
+- Unsolved:
+  the modulation index stays BLE's 0.5,
+  as scaling the Gaussian filter's coefficients at 0x600A20E0 by 0.64 broke the links;
+  longer payloads are refused more often;
+  about 30 % of exchanges get no answer.
+
+What it means for this speaker:
+
+- The project is a source and a central, where a speaker is a sink and a peripheral.
+  Inquiry scan, page scan and the peripheral's side of a link are not done there.
+- A peripheral receives on the sync word of the central's address, the phone's,
+  so the length the modem reads from it is not ours to choose,
+  and the phone's DH3 or DH5 packets may be cut short.
+  Ways around it, all unconfirmed:
+  a role switch that makes the speaker the central,
+  or a fixed receive length, which rvuos, driving the baseband itself, may find.
+- It runs on ESP-IDF, with Espressif's controller hooked at link time;
+  its C6 adapter does not carry over to rvuos, which has no such controller.
+  Its `br_ll/` does: a portable C11 engine,
+  with the hopping, the access code, E0, SAFER+ and SSP's functions,
+  tested against the Core specification's sample data, and a simulator.
 
 On the ESP32-C6, rvuos already has the tools to test the radio's questions:
 it drives the transmitter a sample at a time (rvuos's `user/radio/esp32c6/prog/txdc.c` and `prog/player.c`)
