@@ -128,3 +128,6 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
   its power at 440 Hz 1218 to 123231 times that at 1 kHz, and RMS 0 once the tone had ended.
   The decoder, floating point in the ROM's soft float, takes 86 to 99 ms for 8 frames, 11 to 12 ms a frame,
   where 48 kHz needs 375 frames a second: four times too slow for the stream.
+- **In fixed point the decoder keeps up**: subband samples in Q10, the cosines in Q14, the window in Q15, sums in 64 bits;
+  the same tone decodes the same, RMS 360 to 363, 437 Hz by its zero crossings, its power at 440 Hz 10835 to 82493
+  times that at 1 kHz, and 8 frames take 6.1 to 7.0 ms, 0.8 ms a frame: some 30 % of the core at 48 kHz.

@@ -250,8 +250,8 @@ Where it stands, `radio/esp32c6/hw/btsched.md` says run by run:
 the C6 pages the PC, pairs with Secure Simple Pairing, encrypts with E0,
 answers SDP as an A2DP sink, takes the PC's AVDTP configuration and start,
 and receives SBC that decodes to what the PC played.
-Open: a decoder fast enough, in fixed point, as the core has no FPU;
-the link key kept in flash, so that a bonded PC is not paired again;
+The decoder is fixed point, as the core has no FPU, and takes some 30 % of it at 48 kHz.
+Open: the link key kept in flash, so that a bonded PC is not paired again;
 and the samples out through I2S.
 
 ## Testing

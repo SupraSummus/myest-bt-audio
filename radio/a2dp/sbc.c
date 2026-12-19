@@ -304,23 +304,23 @@ static void sbc_calculate_bits(const sbc_params_t *p, const uint8_t sf[2][8], in
     }
 }
 
-static const float kSynCos[16][8] = {
-    { 0.707106781f, -0.707106781f, -0.707106781f, 0.707106781f, 0.707106781f, -0.707106781f, -0.707106781f, 0.707106781f },
-    { 0.555570233f, -0.980785280f, 0.195090322f, 0.831469612f, -0.831469612f, -0.195090322f, 0.980785280f, -0.555570233f },
-    { 0.382683432f, -0.923879533f, 0.923879533f, -0.382683432f, -0.382683432f, 0.923879533f, -0.923879533f, 0.382683432f },
-    { 0.195090322f, -0.555570233f, 0.831469612f, -0.980785280f, 0.980785280f, -0.831469612f, 0.555570233f, -0.195090322f },
-    { 0.000000000f, -0.000000000f, 0.000000000f, -0.000000000f, 0.000000000f, -0.000000000f, -0.000000000f, -0.000000000f },
-    { -0.195090322f, 0.555570233f, -0.831469612f, 0.980785280f, -0.980785280f, 0.831469612f, -0.555570233f, 0.195090322f },
-    { -0.382683432f, 0.923879533f, -0.923879533f, 0.382683432f, 0.382683432f, -0.923879533f, 0.923879533f, -0.382683432f },
-    { -0.555570233f, 0.980785280f, -0.195090322f, -0.831469612f, 0.831469612f, 0.195090322f, -0.980785280f, 0.555570233f },
-    { -0.707106781f, 0.707106781f, 0.707106781f, -0.707106781f, -0.707106781f, 0.707106781f, 0.707106781f, -0.707106781f },
-    { -0.831469612f, 0.195090322f, 0.980785280f, 0.555570233f, -0.555570233f, -0.980785280f, -0.195090322f, 0.831469612f },
-    { -0.923879533f, -0.382683432f, 0.382683432f, 0.923879533f, 0.923879533f, 0.382683432f, -0.382683432f, -0.923879533f },
-    { -0.980785280f, -0.831469612f, -0.555570233f, -0.195090322f, 0.195090322f, 0.555570233f, 0.831469612f, 0.980785280f },
-    { -1.000000000f, -1.000000000f, -1.000000000f, -1.000000000f, -1.000000000f, -1.000000000f, -1.000000000f, -1.000000000f },
-    { -0.980785280f, -0.831469612f, -0.555570233f, -0.195090322f, 0.195090322f, 0.555570233f, 0.831469612f, 0.980785280f },
-    { -0.923879533f, -0.382683432f, 0.382683432f, 0.923879533f, 0.923879533f, 0.382683432f, -0.382683432f, -0.923879533f },
-    { -0.831469612f, 0.195090322f, 0.980785280f, 0.555570233f, -0.555570233f, -0.980785280f, -0.195090322f, 0.831469612f },
+static const int16_t kSynCosQ14[16][8] = {
+    { 11585, -11585, -11585, 11585, 11585, -11585, -11585, 11585 },
+    { 9102, -16069, 3196, 13623, -13623, -3196, 16069, -9102 },
+    { 6270, -15137, 15137, -6270, -6270, 15137, -15137, 6270 },
+    { 3196, -9102, 13623, -16069, 16069, -13623, 9102, -3196 },
+    { 0, 0, 0, 0, 0, 0, 0, 0 },
+    { -3196, 9102, -13623, 16069, -16069, 13623, -9102, 3196 },
+    { -6270, 15137, -15137, 6270, 6270, -15137, 15137, -6270 },
+    { -9102, 16069, -3196, -13623, 13623, 3196, -16069, 9102 },
+    { -11585, 11585, 11585, -11585, -11585, 11585, 11585, -11585 },
+    { -13623, 3196, 16069, 9102, -9102, -16069, -3196, 13623 },
+    { -15137, -6270, 6270, 15137, 15137, 6270, -6270, -15137 },
+    { -16069, -13623, -9102, -3196, 3196, 9102, 13623, 16069 },
+    { -16384, -16384, -16384, -16384, -16384, -16384, -16384, -16384 },
+    { -16069, -13623, -9102, -3196, 3196, 9102, 13623, 16069 },
+    { -15137, -6270, 6270, 15137, 15137, 6270, -6270, -15137 },
+    { -13623, 3196, 16069, 9102, -9102, -16069, -3196, 13623 },
 };
 
 /* ==== Reference Synthesis Decoder (A2DP Appendix B §12.8) ==== */
@@ -331,7 +331,11 @@ void sbc_dec_init(sbc_dec_t *dec)
     }
     ensure_proto_table();
     memset(dec, 0, sizeof(*dec));
-    memcpy(dec->syn_cos, kSynCos, sizeof(kSynCos));
+    for (int i = 0; i < 80; i++) {
+        /* Synthesis D[i] = -8 * C[i] (A2DP Appendix B Table 12.3), in Q15, once: the core has no FPU. */
+        float d = -8.0f * s_proto_c80[i] * 32768.0f;
+        dec->syn_d[i] = (int32_t)(d >= 0.0f ? d + 0.5f : d - 0.5f);
+    }
 }
 
 typedef struct {
@@ -423,30 +427,41 @@ size_t sbc_decode_frame(sbc_dec_t *dec, const uint8_t *in_buf, size_t in_len,
         .bit_used = 0u,
     };
 
-    float sb_sample[16][2][8];
+    /*
+     * Fixed point, as the core has no FPU: subband samples in Q10, the cosines in Q14, the window in Q15,
+     * products summed in 64 bits. A sample is 2^(sf+1) ((2q+1)/levels - 1), the division by levels a product with
+     * 2^30/levels.
+     */
+    enum { F = 10 };
+    static const uint32_t inv_levels[17] = {
+        0u, 1073741824u, 357913941u, 153391689u, 71582788u, 34636833u, 17043521u, 8454660u, 4210752u,
+        2101256u, 1049601u, 524544u, 262208u, 131088u, 65540u, 32769u, 16384u,
+    };
+    int32_t sb_sample[16][2][8];
     memset(sb_sample, 0, sizeof(sb_sample));
 
     for (int blk = 0; blk < (int)p.blocks; blk++) {
         for (int ch = 0; ch < n_ch; ch++) {
             for (int sb = 0; sb < 8; sb++) {
                 int b = bits[ch][sb];
-                if (b <= 0) {
-                    sb_sample[blk][ch][sb] = 0.0f;
-                } else {
+                if (b > 0 && b <= 16) {
                     uint32_t q = br_get(&br, b);
-                    uint32_t levels = (1u << b) - 1u;
-                    float scale = (float)(1u << (sf[ch][sb] + 1u));
-                    sb_sample[blk][ch][sb] = scale * (((float)(q * 2u + 1u) / (float)levels) - 1.0f);
+                    uint32_t sfs = sf[ch][sb] + 1u;
+                    int64_t num = (int64_t)(((uint64_t)(q * 2u + 1u)) << sfs);
+                    sb_sample[blk][ch][sb] =
+                        (int32_t)((num * (int64_t)inv_levels[b]) >> (30 - F)) - (int32_t)(1 << (sfs + F));
+                } else if (b > 16) {
+                    (void)br_get(&br, b);
                 }
             }
         }
         if (p.mode == SBC_MODE_JOINT_STEREO) {
             for (int sb = 0; sb < 7; sb++) {
                 if (join_byte & (uint8_t)(1u << (7 - sb))) {
-                    float m = sb_sample[blk][0][sb];
-                    float s = sb_sample[blk][1][sb];
-                    sb_sample[blk][0][sb] = m + s;
-                    sb_sample[blk][1][sb] = m - s;
+                    int32_t m = sb_sample[blk][0][sb];
+                    int32_t sd = sb_sample[blk][1][sb];
+                    sb_sample[blk][0][sb] = m + sd;
+                    sb_sample[blk][1][sb] = m - sd;
                 }
             }
         }
@@ -456,33 +471,24 @@ size_t sbc_decode_frame(sbc_dec_t *dec, const uint8_t *in_buf, size_t in_len,
         for (int blk = 0; blk < (int)p.blocks; blk++) {
             int16_t ch_out[2][8];
             for (int ch = 0; ch < n_ch; ch++) {
-                float *v = dec->syn_v[ch];
-                memmove(&v[16], &v[0], 144u * sizeof(float));
+                int32_t *v = dec->syn_v[ch];
+                memmove(&v[16], &v[0], 144u * sizeof(int32_t));
                 for (int k = 0; k < 16; k++) {
-                    float acc = 0.0f;
+                    int64_t acc = 0;
                     for (int sb = 0; sb < 8; sb++) {
-                        acc += dec->syn_cos[k][sb] * sb_sample[blk][ch][sb];
+                        acc += (int64_t)kSynCosQ14[k][sb] * sb_sample[blk][ch][sb];
                     }
-                    v[k] = acc;
-                }
-                float u[80];
-                for (int i = 0; i < 5; i++) {
-                    memcpy(&u[i * 16],     &v[i * 32],      8u * sizeof(float));
-                    memcpy(&u[i * 16 + 8], &v[i * 32 + 24], 8u * sizeof(float));
-                }
-                float w[80];
-                for (int i = 0; i < 80; i++) {
-                    /* Synthesis D[i] = -8 * C[i] (A2DP Appendix B Table 12.3) */
-                    w[i] = (-8.0f * s_proto_c80[i]) * u[i];
+                    v[k] = (int32_t)(acc >> 14);
                 }
                 for (int j = 0; j < 8; j++) {
-                    float s = 0.0f;
-                    for (int m = 0; m < 10; m++) {
-                        s += w[j + 8 * m];
+                    int64_t acc = 0;
+                    for (int m = 0; m < 5; m++) {
+                        /* u[16m + j] = v[32m + j], u[16m + 8 + j] = v[32m + 24 + j] */
+                        acc += (int64_t)dec->syn_d[16 * m + j] * v[32 * m + j];
+                        acc += (int64_t)dec->syn_d[16 * m + 8 + j] * v[32 * m + 24 + j];
                     }
-                    if (s > 32767.0f) s = 32767.0f;
-                    if (s < -32768.0f) s = -32768.0f;
-                    ch_out[ch][j] = (int16_t)(s >= 0.0f ? (int)(s + 0.5f) : -(int)(0.5f - s)); /* lrintf, near enough */
+                    int32_t o = (int32_t)((acc + ((int64_t)1 << (14 + F))) >> (15 + F));
+                    ch_out[ch][j] = (int16_t)(o > 32767 ? 32767 : o < -32768 ? -32768 : o);
                 }
             }
             for (int j = 0; j < 8; j++) {

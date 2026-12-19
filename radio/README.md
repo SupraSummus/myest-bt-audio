@@ -7,7 +7,7 @@ under its MIT license, which `br_ll/LICENSE` keeps; `br_ll/shim/` is this reposi
 under the same license, `lmp/LICENSE`, turned from C++ into C: its anonymous namespaces made static,
 its structs given typedefs, and nothing else changed.
 `a2dp/sbc.c` and `sbc.h` are that project's `p4_bt_classic/src/sbc_enc.c` and `.h`, the same license,
-with the encoder left out, the cosine table computed beforehand and `lrintf` replaced, as the C6's ROM has neither.
+with the encoder left out, and its synthesis turned to fixed point, as the C6 has no FPU and its ROM no `cos`.
 `a2dp/sink.c` and `sink.h` are this repository's.
 
 `esp32c6/` is the ESP32-C6's radio driver of rvuos,

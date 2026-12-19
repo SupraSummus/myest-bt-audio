@@ -33,7 +33,7 @@ with the radio's driver in `radio/`:
 see `Makefile` and `DESIGN.md`, "Where the code lives".
 `brinq` pages a PC over Basic Rate, pairs with it, and receives its A2DP stream:
 the PC plays to it as to a speaker, and the SBC it sends decodes to the tone played.
-Decoding is not yet fast enough to keep up, and nothing reaches a DAC yet.
+The decoder keeps up with the stream, in fixed point; nothing reaches a DAC yet.
 
 ## Conventions
 

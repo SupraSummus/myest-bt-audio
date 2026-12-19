@@ -45,8 +45,8 @@ typedef struct {
 
 
 typedef struct {
-    float syn_v[2][160];     /* Per-channel polyphase synthesis state */
-    float syn_cos[16][8];    /* Precomputed cos((sb + 0.5) * (k + 4) * pi / 8) */
+    int32_t syn_v[2][160];   /* Per-channel polyphase synthesis state, Q10 */
+    int32_t syn_d[80];       /* The synthesis window, -8 C[i], Q15 */
 } sbc_dec_t;
 
 uint16_t sbc_frame_length(const sbc_params_t *params);
