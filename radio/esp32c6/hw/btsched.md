@@ -1,0 +1,66 @@
+# The BLE scheduler: how Espressif's controller drives btmac
+
+Espressif's BLE controller for the ESP32-C6 does not write btmac's packet words, 0x600a1500 to 0x600a1560,
+which the RF test firmware writes, see `btbb.md`.
+It builds items in RAM and hands them to a scheduler in hardware, which runs each at its time.
+This file says what is known of that, and from where.
+
+## Sources
+
+- **The controller**, `libble_app.a` of `esp32c6-bt-lib` commit 250e75199e87, the one ESP-IDF v5.5 pins,
+  SHA-256 fa816b02b51ae563003da5debad67ec9b80e90db9cd736bb2e0fb64224c7093b,
+  which `tools/fetch-blelib.sh` fetches and unpacks.
+  Its objects keep their function names but no debug information.
+  `tools/symexec.py` reads a function's register accesses with the values they write, straight-line,
+  branches not followed.
+  The ESP32-C6's ROM holds no BLE code: its `_text_start_btdm_rom` and `_text_end_btdm_rom` are one address,
+  so the whole controller is the library's.
+- **esp32-p4-c6-le-audio**, MIT, `c6_firmware/main/br_c6_radio.c`,
+  which builds raw items for the stock controller's scheduler and says it checked their layout against the same library;
+  its item and link-state words below are from it, and unconfirmed here.
+
+## The scheduler's words
+
+From the library's functions, as named; roles are hypotheses where marked.
+
+| word | who touches it | what |
+|---|---|---|
+| 0x600a1028 | `r_ble_lll_sched_run` writes 1, last | hypothesis: the scheduler's start |
+| 0x600a1304 | `r_ble_lll_sched_run` sets bits 3, 15, 21, 27, 28; `r_ble_phy_init_registers` keeps bit 17 alone | enables, unnamed |
+| 0x600a1314 | `r_ble_lll_sched_run` sets bits 3, 7, 8 | enables, unnamed |
+| 0x600a1308 | `r_ble_phy_init_registers` writes 0xffffffff | hypothesis: interrupt status cleared |
+| 0x600a1844 | `r_ble_phy_init_registers` writes 0x40800000 | the base the items' 20-bit offsets add to |
+| 0x600a18fc | `r_ble_lll_sched_insertion_end`, `rfmgmt_enable`, `restart_link` write an item's offset | the first item the hardware runs (br_c6_radio.c: "schedule item handed to the baseband") |
+| 0x600a1900 | read by the scheduler's walks | the item running: bit 31 while one is, low 20 bits its offset (br_c6_radio.c) |
+| 0x600a1904 | read beside 0x600a1900 | hypothesis: the next item |
+| 0x600a190c | `r_ble_lll_sched_execution_lock` writes bit 31 and an item's offset, the unlock clears | holds the hardware off an item while software changes it |
+| 0x600a1924 | `r_ble_lll_rfmgmt_timer_tick_get` reads it | the link layer's clock, which items' start and end times count in |
+| 0x600a1928, 0x600a192c | `rfmgmt_enable` writes 0x600a192c and sets 0x600a1928's bit 31 | hypothesis: the link layer's clock loaded from the RTC timer on waking |
+| 0x600ae000 to 0x600ae058 | `r_hal_timer_init`, `_start_at`, the RF management | the RTC timer of the controller's sleep |
+
+`r_ble_phy_init_registers` also writes 0x600a1538 0x65b, 0x600a18a4 and 0x600a18a8 0x02020202,
+0x600a18ac 0xff0002, 0x600a185c 8, 0x600a1800 0x80000000, 0x600a1940 0x3e8,
+the fields of 0x600a1650, 0x600a1654, 0x600a1908, 0x600a191c, 0x600a194c to 0x600a195c, 0x600a1a08, 0x600a1a0c and 0x600a1b20,
+and words of 0x600a88xx and 0x600a9400, in that order.
+
+## An item
+
+br_c6_radio.c's, by its words; offsets are of 0x40800000.
+
+- The **schedule item**, 72 bytes: word 0's low 20 bits the next item's offset, bit 20 set;
+  byte 2 bits 4 and 6, a single TX (0x10) or RX (0x40);
+  word 1's low 20 bits the link state's offset;
+  words 2 and 11 the start, word 12 the end, in the link layer's clock;
+  word 4 0x00100000 for the 1M PHY, the rate in bits 28 to 31;
+  word 5 the RF channel, MHz above 2402, in bits 8 to 14, and 0x7f in the low 7 bits;
+  word 6 a timing word of the controller's module, ORed with 0x18000000;
+  word 7 0x000f0001 for TX, and for RX the search for the access address in us in its low half;
+  bytes 52 to 55 the controller's own: byte 53 the item's type.
+- The **link state**, 120 bytes: word 0 bit 31 active, bits 20 to 27 0xff, bit 28 BLE whitening, low 20 bits the TX descriptor's offset plus 4;
+  word 1 bits 20 to 27 the TX power's index;
+  word 2 bits 20 to 27 the longest packet received, low 20 bits the RX descriptor's offset plus 4;
+  word 5 bit 27 set, bit 26 for TX;
+  word 9 the CRC's initial value, word 10's low byte the coexistence priority, word 12 the access address.
+- A **descriptor**, 16 bytes: its first half-word the length times 8, word 2 the buffer's offset.
+  The TX buffer holds the PDU's header at byte 16, its length at 17 and the payload from 18;
+  the RX buffer a status word at 12, RSSI at 15, a time stamp at 16, and the header after the access address at 28.
