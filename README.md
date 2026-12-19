@@ -1,0 +1,33 @@
+# myest-bt-audio
+
+A Bluetooth speaker built from an ESP32-C3 and a UDA1334A I2S DAC,
+running on [rvuos](https://github.com/SupraSummus/rvuos),
+a capability-based microkernel for RISC-V microcontrollers.
+
+The speaker is built against rvuos at commit `470679edb7f7ea72746eda405f1c3db1c77f2192`.
+rvuos is not a submodule:
+this repository uses SHA-256 object names and rvuos uses SHA-1,
+and git cannot record a commit of one format in a tree of the other.
+
+## Hardware
+
+- An ESP32-C3 module with a 0.42" OLED display,
+  Kamami 5902186332720.
+- Adafruit's I2S stereo decoder breakout with NXP's UDA1334ATS.
+
+`DESIGN.md` says what is known of each part,
+how they connect,
+and which decisions are still open.
+
+## Status
+
+Nothing runs yet.
+rvuos has no ESP32-C3 board,
+and the ESP32-C3 has Bluetooth Low Energy only,
+so the usual Bluetooth speaker profile, A2DP, is out of reach;
+`DESIGN.md`, "Open decisions", lists the ways forward.
+
+## Conventions
+
+Prose in this repository uses semantic line breaks,
+see [sembr.org](https://sembr.org/) and `CLAUDE.md`.
