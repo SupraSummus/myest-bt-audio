@@ -113,3 +113,12 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
   then the PC let us 3-slot packets. 27 PDUs in and 26 out; 33 packets with a CRC, none wrong.
   The PC's DHKey check came 28 s after ours, as if it waited on its user;
   BlueZ kept no record of the device after the run.
+- **A2DP's audio reached the C6** (`prog/brinq.c` with `radio/a2dp/`, `earlysetup=1`, `rxlen=200`, `slots=3`,
+  `connwait=1700`, and `tools/bt-agent.py` answering BlueZ's authorization):
+  the PC's host saw the link only once our LMP_setup_complete went before pairing, `earlysetup=1`;
+  then it read our SDP record, paired, set SBC at 48 kHz, joint stereo, 16 blocks, 8 subbands, bitpool 2 to 53,
+  opened and started the stream when a 20 s tone was played to its sink `bluez_output.<address>.1`,
+  and 713 media packets came, 7995 SBC frames, none malformed: 21.3 s of audio.
+  The PC sends the media in DM3, 3-slot packets, whatever LMP_max_slot says;
+  with the 46 bytes the address gave, `rxlen=46`, not one DM3 came whole (2963 with a wrong CRC, DM1 and DH1 all right),
+  so the address is derived with 200 in its sync word's fifth byte, and the RX read 1700 us after its first bytes.

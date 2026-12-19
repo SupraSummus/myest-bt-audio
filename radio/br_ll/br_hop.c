@@ -310,7 +310,7 @@ uint8_t br_hop_connection(uint32_t master_ulap, uint32_t clk, br_afh_state_t *af
 
 void br_derive_c6_bdaddr(const uint8_t seed_mac[6], uint8_t rxd_len_target, uint8_t out_bdaddr[6])
 {
-	uint8_t rxd = (rxd_len_target >= 40u && rxd_len_target <= 60u) ? rxd_len_target : 46u;
+	uint8_t rxd = (rxd_len_target >= 40u) ? rxd_len_target : 46u; /* up to 255: 3-slot packets, this repository's */
 	uint32_t base_lap = (uint32_t)seed_mac[0] | ((uint32_t)seed_mac[1] << 8) | ((uint32_t)seed_mac[2] << 16);
 	/* Avoid reserved Inquiry LAP range 0x9E8B00..0x9E8B3F */
 	uint8_t uap = (uint8_t)(seed_mac[3] ^ 0x5Au);

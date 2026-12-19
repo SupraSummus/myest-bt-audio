@@ -90,6 +90,9 @@ typedef struct btc_lmp {
     bool    enc_started;
     bool    encrypted;
     bool    setup_finished;
+    bool    setup_complete_sent; /* our LMP_setup_complete, which goes once: first at the setup's end, or as the answer */
+    bool    early_setup_complete; /* send it as soon as the host connection is accepted, before pairing */
+    uint8_t peer_slots_we_take;  /* the longest packet the peer may send us, 1 or 3 slots; 1 unless set after start */
     uint8_t enc_key_size;
     uint8_t pending_au_rand[16];
     uint8_t expected_sres[4];

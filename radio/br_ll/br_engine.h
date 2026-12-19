@@ -115,6 +115,13 @@ typedef struct {
 } br_link_diag_t;
 void br_engine_get_link_diag(const br_engine_t *eng, br_link_diag_t *out);
 
+/* Packets with a CRC received whole and received with it wrong, by their header's type (bench trace, this
+ * repository's addition). */
+extern uint32_t br_rx_type_ok[16], br_rx_type_err[16];
+/* The bytes the C6 captures after the access address of our own sync word, its fifth byte, which the address is
+ * derived to hold: 46 for 1-slot packets, about 200 for 3-slot ones; set before br_engine_init (this repository's). */
+extern uint8_t br_rx_len_target;
+
 /* A stretch in which the peer answered nothing: BR_GAP_MIN_PAIRS or more pairs on the air in a row. Sound trial 11
  * had one of 9 to 20 pairs in every second; when they start and how long they last says where they come from. */
 #define BR_GAP_MIN_PAIRS 3u

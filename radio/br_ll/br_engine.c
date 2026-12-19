@@ -226,6 +226,9 @@ static void refresh_local_identity(br_engine_t *e, const uint8_t bd_addr[6])
 	e->local_cac_sw = br_syncword_from_lap(e->local_lap);
 }
 
+uint32_t br_rx_type_ok[16], br_rx_type_err[16];
+uint8_t br_rx_len_target = 46u;
+
 size_t br_engine_storage_size(void)
 {
 	return sizeof(struct br_engine);
@@ -243,7 +246,7 @@ br_engine_t *br_engine_init(void *storage, size_t storage_bytes,
 
 	uint8_t derived[6];
 	static const uint8_t default_seed[6] = {0x12u, 0x34u, 0x56u, 0x78u, 0x9Au, 0xBCu};
-	br_derive_c6_bdaddr(seed_mac ? seed_mac : default_seed, 46u, derived);
+	br_derive_c6_bdaddr(seed_mac ? seed_mac : default_seed, br_rx_len_target, derived);
 	refresh_local_identity(e, derived);
 
 	e->knobs.tx_mode             = BR_TX_MODE_IN_PAYLOAD;
@@ -1306,10 +1309,12 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 	}
 
 	if (!dec.crc_ok) {
+		br_rx_type_err[dec.hdr.type & 15u]++;
 		e->stats.rx_crc_err++;
 		e->peer_arqn_to_send = 0u; /* NAK */
 		return;
 	}
+	br_rx_type_ok[dec.hdr.type & 15u]++;
 	e->stats.rx_crc_ok++;
 	e->peer_arqn_to_send = 1u; /* ACK */
 
@@ -1779,7 +1784,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		}
 		uint8_t bd[6];
 		if (param[11] != 0u) {
-			br_derive_c6_bdaddr(&param[5], 46u, bd);
+			br_derive_c6_bdaddr(&param[5], br_rx_len_target, bd);
 		} else {
 			memcpy(bd, &param[5], 6);
 		}

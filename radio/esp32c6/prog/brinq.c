@@ -19,6 +19,7 @@
 
 #include "br_engine.h"
 #include "btc_lmp.h"
+#include "sink.h"
 #include "btbb.h"
 #include "devices.h"
 #include "drv.h"
@@ -468,6 +469,8 @@ static void op_gauss(void *ctx, bool enable)
 /* ---- the link manager, radio/lmp/, above the engine ---- */
 
 static btc_lmp_t lmp;
+static bool early_setup; /* earlysetup=: LMP_setup_complete before pairing */
+static uint8_t peer_slots = 1; /* slots=: the longest packet the peer may send, 1 or 3 */
 static bool lmp_on;
 
 static void vendor(uint8_t sub, const uint8_t *data, uint8_t len)
@@ -533,6 +536,9 @@ static void lmp_done(void *ctx, bool ok, uint8_t err)
 {
     (void)ctx;
     drv_say("brinq: LMP setup %s, reason %02x\n", ok ? "done" : "failed", err);
+    if (ok) {
+        a2dp_sink_link_up();
+    }
 }
 
 static void lmp_slots(void *ctx, uint8_t n, uint8_t why, uint8_t err)
@@ -552,6 +558,50 @@ static const btc_lmp_ops_t lmp_ops = {
     .on_peer_max_slots = lmp_slots,
 };
 
+/* ---- A2DP's sink, radio/a2dp/, on the link: its frames out through a queue the main loop empties ---- */
+
+#define ACL_QUEUE 8u
+static struct {
+    uint16_t len;
+    uint8_t h4[5 + 672];
+} acl_q[ACL_QUEUE];
+static uint32_t acl_head, acl_tail;
+static volatile uint32_t sbc_frames_seen; /* what the decoder, still to come, will take */
+
+static bool a2dp_send(void *ctx, const uint8_t *frame, uint16_t len)
+{
+    (void)ctx;
+    if (acl_tail - acl_head >= ACL_QUEUE || len > 672u) {
+        return false;
+    }
+    uint8_t *h = acl_q[acl_tail % ACL_QUEUE].h4;
+    h[0] = 0x02;
+    h[1] = 0x00; /* the ACL handle, 0x0b00 */
+    h[2] = 0x0b;
+    h[3] = (uint8_t)len;
+    h[4] = (uint8_t)(len >> 8);
+    memcpy(h + 5, frame, len);
+    acl_q[acl_tail % ACL_QUEUE].len = (uint16_t)(5u + len);
+    acl_tail++;
+    return true;
+}
+
+static void a2dp_log(void *ctx, const char *line)
+{
+    (void)ctx;
+    drv_say("a2dp: %s\n", line);
+}
+
+static void a2dp_media(void *ctx, const uint8_t *sbc, uint16_t len, uint8_t count)
+{
+    (void)ctx;
+    (void)sbc;
+    (void)len;
+    sbc_frames_seen += count;
+}
+
+static const struct a2dp_sink_ops a2dp_ops = { .send = a2dp_send, .log = a2dp_log, .media = a2dp_media };
+
 static bool repage;      /* the last page failed: page again */
 static uint32_t pages, conns;
 
@@ -566,6 +616,8 @@ static void op_hci(void *ctx, const uint8_t *h4, uint16_t len)
             memcpy(peer, h4 + 6, 6);
             btc_lmp_init(&lmp, &lmp_ops, own, "rvuos speaker", "0000");
             btc_lmp_start(&lmp, peer, BTC_LMP_GOAL_CONNECT);
+            lmp.early_setup_complete = early_setup;
+            lmp.peer_slots_we_take = peer_slots;
             lmp_on = true;
         } else {
             repage = true;
@@ -598,7 +650,15 @@ static void op_hci(void *ctx, const uint8_t *h4, uint16_t len)
         }
         return;
     }
+    if (len >= 5 && h4[0] == 0x02) {
+        a2dp_sink_on_frame(h4 + 5, (uint16_t)(len - 5u));
+        return;
+    }
+    if (len >= 2 && h4[0] == 0x04 && h4[1] == 0x13) { /* number of completed packets */
+        return;
+    }
     if (len >= 4 && h4[0] == 0x04 && h4[1] == 0x05) {
+        a2dp_sink_link_down();
         lmp_on = false;
         repage = true;
     }
@@ -669,6 +729,9 @@ void drv_run(struct drv *d, struct self *own)
     chain_pairs = config_number(d->conf, d->conf_len, "chain", 1) != 0u;
     rx_early_us = config_number(d->conf, d->conf_len, "rxearly", 50);
     conn_wait_us = config_number(d->conf, d->conf_len, "connwait", 380);
+    early_setup = config_number(d->conf, d->conf_len, "earlysetup", 0) != 0u;
+    peer_slots = (uint8_t)config_number(d->conf, d->conf_len, "slots", 1);
+    br_rx_len_target = (uint8_t)config_number(d->conf, d->conf_len, "rxlen", 46);
     uint32_t inq = config_number(d->conf, d->conf_len, "inq", 8);
 
     radio_up();
@@ -703,7 +766,8 @@ void drv_run(struct drv *d, struct self *own)
         drv_say("brinq: inquiry %s\n", br_engine_hci_from_host(engine, inquiry, sizeof(inquiry)) ? "taken" : "refused");
     }
 
-    uint64_t told = osi_now_us(), lmp_tick = told;
+    uint64_t told = osi_now_us(), lmp_tick = told, a2dp_tick = told;
+    a2dp_sink_init(&a2dp_ops);
     for (;;) {
         child_answer(&d->c);
         if (d->leave) {
@@ -716,6 +780,14 @@ void drv_run(struct drv *d, struct self *own)
             const uint8_t again[] = { 0x01, 0x05, 0x04, 0x0d, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0],
                                       0x18, 0xcc, 0x01, 0x00, 0x00, 0x00, 0x00 };
             br_engine_hci_from_host(engine, again, sizeof(again));
+        }
+        while (acl_head != acl_tail) {
+            br_engine_hci_from_host(engine, acl_q[acl_head % ACL_QUEUE].h4, acl_q[acl_head % ACL_QUEUE].len);
+            acl_head++;
+        }
+        if (osi_now_us() - a2dp_tick >= 100000u) {
+            a2dp_tick = osi_now_us();
+            a2dp_sink_tick();
         }
         if (lmp_on && osi_now_us() - lmp_tick >= 500000u) {
             lmp_tick = osi_now_us();
@@ -730,9 +802,23 @@ void drv_run(struct drv *d, struct self *own)
             br_diag_stats_t ds;
             br_engine_get_stats(engine, &ds);
             if (br_engine_get_state(engine) == BR_STATE_CONNECTED) {
+                struct a2dp_sink_stats as;
+                a2dp_sink_stats(&as);
+                drv_say("brinq: a2dp: frames in %u out %u, sdp %u, avdtp %u, media %u, sbc %u bad %u%s\n",
+                        (unsigned)as.frames_in, (unsigned)as.frames_out, (unsigned)as.sdp_requests,
+                        (unsigned)as.avdtp_cmds, (unsigned)as.media_packets, (unsigned)as.sbc_frames,
+                        (unsigned)as.sbc_bad, a2dp_sink_streaming() ? ", streaming" : "");
+                (void)sbc_frames_seen;
                 drv_say("brinq: link: crc %u/%u, lmp in %u out %u, acks %u naks %u\n", (unsigned)ds.rx_crc_ok,
                         (unsigned)ds.rx_crc_err, (unsigned)ds.lmp_rx_cnt, (unsigned)ds.lmp_tx_cnt, (unsigned)ds.tx_acks,
                         (unsigned)ds.tx_naks);
+            }
+            if (a2dp_sink_streaming()) {
+                drv_say("brinq: crc by type ok/err: DM1 %u/%u DH1 %u/%u DM3 %u/%u DH3 %u/%u DM5 %u/%u DH5 %u/%u\n",
+                        (unsigned)br_rx_type_ok[3], (unsigned)br_rx_type_err[3], (unsigned)br_rx_type_ok[4],
+                        (unsigned)br_rx_type_err[4], (unsigned)br_rx_type_ok[10], (unsigned)br_rx_type_err[10],
+                        (unsigned)br_rx_type_ok[11], (unsigned)br_rx_type_err[11], (unsigned)br_rx_type_ok[14],
+                        (unsigned)br_rx_type_err[14], (unsigned)br_rx_type_ok[15], (unsigned)br_rx_type_err[15]);
             }
             br_page_progress_t pp;
             br_engine_get_page_progress(engine, &pp);

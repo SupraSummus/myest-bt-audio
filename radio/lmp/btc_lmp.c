@@ -553,7 +553,7 @@ static void fill_rand(btc_lmp_t *lmp, uint8_t *buf, size_t len)
 /* The peer's own packets stay at one slot: the C6 takes 1-slot packets only (46-byte capture). */
 static void tx_max_slot_1(btc_lmp_t *lmp)
 {
-    uint8_t ms1[2] = { (uint8_t)((LMP_MAX_SLOT << 1) | my_init_tid(lmp)), 1u };
+    uint8_t ms1[2] = { (uint8_t)((LMP_MAX_SLOT << 1) | my_init_tid(lmp)), lmp->peer_slots_we_take >= 3u ? 3u : 1u };
     tx_pdu(lmp, ms1, 2u);
 }
 
@@ -571,6 +571,11 @@ static void finish_setup(btc_lmp_t *lmp, bool ok, uint8_t err_reason)
         return;
     }
     lmp->setup_finished = true;
+    /* Both sides send LMP_setup_complete before any L2CAP (Core v5.4 Vol 2 Part C 4.1.2); a PC waits for ours. */
+    if (ok && !lmp->setup_complete_sent) {
+        lmp->setup_complete_sent = true;
+        tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
+    }
     if (ok && !lmp->is_slave_sim && lmp->goal == BTC_LMP_GOAL_CONNECT && lmp->peer_max_slots_allowed < 3u) {
         /* LMP_max_slot_req "can be sent at any time after connection setup is completed" (Core Spec Vol 2 Part C
          * 4.1.10): asking with the first PDUs of the setup, as this did until the third sound trial, is too early.
@@ -892,6 +897,11 @@ void btc_lmp_on_tick(btc_lmp_t *lmp)
         return;
     }
     lmp->peer_slot_req_waiting = false;
+    if (lmp->peer_slots_we_take >= 3u) {
+        /* A receiver that takes 3-slot packets, see btc_lmp.h: the peer's request is granted. */
+        tx_accepted(lmp, LMP_MAX_SLOT_REQ, lmp->peer_slot_req_tid);
+        return;
+    }
     tx_not_accepted(lmp, LMP_MAX_SLOT_REQ, 0x20u, lmp->peer_slot_req_tid);
     tx_max_slot_1(lmp);
 }
@@ -1194,7 +1204,10 @@ void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         break;
 
     case LMP_SETUP_COMPLETE:
-        tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
+        if (!lmp->setup_complete_sent) {
+            lmp->setup_complete_sent = true;
+            tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
+        }
         break;
 
     case LMP_CLKOFFSET_REQ: {
@@ -1491,6 +1504,11 @@ void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             break;
         case LMP_HOST_CONNECTION_REQ:
             lmp->host_conn_accepted = true;
+            if (lmp->early_setup_complete && !lmp->setup_complete_sent) {
+                /* The setup's end said before pairing, which then runs on a connection the peer's host knows of. */
+                lmp->setup_complete_sent = true;
+                tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
+            }
             if (lmp->encrypted) {
                 finish_setup(lmp, true, 0u);
             } else {

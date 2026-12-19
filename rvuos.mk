@@ -9,12 +9,13 @@ $(BUILD)/$(RADIO_ESP)/%.o: CFLAGS += $(USER_INC)
 
 # br_ll, the portable Basic Rate engine of radio/br_ll/, linked into every radio program, which the linker keeps of
 # only what a program calls; its includes of the C library's string.h go to rvuos's lib/libc.h through its shim.
-# The link manager of radio/lmp/ goes the same way.
+# The link manager of radio/lmp/ and A2DP's sink of radio/a2dp/ go the same way.
 BR_LL     := $(RADIO_ESP)/../br_ll
 BR_LMP    := $(RADIO_ESP)/../lmp
-BR_LL_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(wildcard $(BR_LL)/*.c $(BR_LMP)/*.c))
+BR_A2DP   := $(RADIO_ESP)/../a2dp
+BR_LL_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(wildcard $(BR_LL)/*.c $(BR_LMP)/*.c $(BR_A2DP)/*.c))
 $(BR_LL_OBJ): CFLAGS += $(USER_INC) -I$(BR_LL) -I$(BR_LL)/shim
-$(BUILD)/$(RADIO_ESP)/prog/%.o: CFLAGS += -I$(BR_LL) -I$(BR_LL)/shim -I$(BR_LMP)
+$(BUILD)/$(RADIO_ESP)/prog/%.o: CFLAGS += -I$(BR_LL) -I$(BR_LL)/shim -I$(BR_LMP) -I$(BR_A2DP)
 RADIO_PROG_OBJ += $(BR_LL_OBJ)
 $(foreach p,$(RADIO_PROGS),$(eval $(BUILD)/radio-$(p).elf: $(BR_LL_OBJ)))
 
