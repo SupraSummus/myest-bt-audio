@@ -47,11 +47,66 @@ as an I2S master with no MCLK.
 
 ## The board: ESP32-C3 module with a 0.42" OLED
 
-Unconfirmed, pending the module's datasheet:
-which variant of the C3 it carries and how much flash,
-which GPIOs reach its pins,
-which controller drives the display and on which pins,
-and whether its USB port is the C3's own USB Serial/JTAG or a separate bridge.
+Kamami sells it as modESP32C3withOLED.
+From Kamami's description and the vendor's pinout picture:
+
+- 4 MB of flash, a ceramic antenna, 24.8 by 20.45 mm.
+- Power on USB-C or on the 5V pin, 3.3 to 6 V,
+  and a 3.3V pin out.
+- Wireless: Wi-Fi 802.11 b/g/n and Bluetooth LE 5.0.
+- A blue LED on GPIO8,
+  a BOOT button, BO0, held while USB is plugged in to enter download mode,
+  and a RESET button.
+- The left header, top to bottom:
+  5V, GND, 3.3V, GPIO20 (RX), GPIO21 (TX), GPIO2, GPIO1, GPIO0.
+- The right header, top to bottom:
+  GPIO10, GPIO9, GPIO8, GPIO7, GPIO6, GPIO5, GPIO4, GPIO3.
+- The picture marks GPIO8 and GPIO9 as I2C SDA and SCL,
+  GPIO7, GPIO6 and GPIO5 as SPI SS, MOSI and MISO,
+  GPIO0 to GPIO5 as ADC inputs A0 to A5,
+  though the description counts 4 ADC channels,
+  and GPIO20 and GPIO21 as a UART.
+  These are names a framework gives the pins,
+  not wiring on the board.
+
+Unconfirmed:
+
+- Which controller drives the display, and on which pins.
+  The picture names no display pins.
+  Boards of this kind are reported to carry an SSD1306-type controller, 72 by 40 pixels,
+  on I2C at GPIO5 and GPIO6,
+  but neither the picture nor the description says so;
+  an I2C scan on the board will tell.
+- Whether the USB port is the C3's own USB Serial/JTAG.
+  The picture shows no bridge chip, and GPIO18 and GPIO19, the C3's USB pins, reach no header,
+  which suggests it is.
+
+### Pins for the DAC
+
+The C3 routes I2S's signals to any GPIO through its GPIO matrix.
+The DAC's three lines avoid:
+
+- the strapping pins, GPIO2, GPIO8 and GPIO9,
+  which the ROM reads at reset, and GPIO8 also drives the LED;
+- GPIO5 and GPIO6, until the display's bus is known;
+- GPIO20 and GPIO21, where the ROM prints its boot messages.
+
+That leaves GPIO0, GPIO1, GPIO3, GPIO4, GPIO7 and GPIO10.
+The proposed wiring keeps the DAC on the right header:
+
+| Breakout | Board |
+|---|---|
+| BCLK | GPIO3 |
+| WSEL | GPIO4 |
+| DIN | GPIO7 |
+| MUTE | GPIO10, or left open, which the breakout's default leaves unmuted (unconfirmed) |
+| VIN | 5V or 3.3V |
+| GND | GND |
+
+VIN on 5V lets the breakout's own regulator make its 3.3 V,
+which Adafruit's guide prefers for a quiet supply.
+
+### The chip
 
 Of the ESP32-C3 itself, from Espressif's datasheet, to be checked against it section by section:
 
@@ -96,7 +151,9 @@ and an observer that counts BLE packets on the nRF52840 (rvuos's `user/observer/
      with no connection and no pairing,
      and decodes LC3.
      It needs a source that broadcasts,
-     and a BLE 5.2 isochronous receive that the C3's radio may or may not manage;
+     and a BLE 5.2 isochronous receive.
+     The C3 is sold as BLE 5.0, which has no isochronous channels,
+     so this rests on whether a link layer of our own can keep their timing on the C3's radio;
      unconfirmed.
    - LE Audio unicast:
      the phone connects and streams over a connected isochronous stream.
