@@ -225,6 +225,27 @@ its Basic Rate hands packets to Espressif's controller, which only runs under ES
 Its portable `br_ll/` still applies; what sends and receives on the radio is to be written on the BT MAC's packet engine, btmac,
 which rvuos knows only from Espressif's RF test firmware, see `radio/esp32c6/hw/btbb.md`.
 
+## Basic Rate on the ESP32-C6's scheduler
+
+This driver sends and receives BLE packets through the BLE scheduler in hardware, with no controller,
+see `radio/esp32c6/hw/btsched.md`:
+the PC hears its advertisement, and it receives the advertisers around it.
+Basic Rate goes the same way, as esp32-p4-c6-le-audio's does through Espressif's controller:
+raw items on the 1 MHz grid, the hardware's whitening off,
+the correlator on the 32 low bits of a sync word, the rest of each packet in software.
+Its portable `br_ll/` is the engine above the radio.
+
+**The speaker is the baseband's master: it pages the phone.**
+A slave receives on the master's access code, and the correlator takes the length of what follows
+from that sync word's fifth byte, so a slave's reception is bounded by a byte of the phone's address.
+As master the speaker receives on its own access code, and picks an address whose byte lets a DH3 packet in whole.
+A2DP's roles do not follow the baseband's: the speaker is the sink and the acceptor of the stream either way,
+as a speaker that reconnects to its phone already pages it.
+Open: how a phone that has never met the speaker is first paired,
+whether the user makes the phone discoverable and the speaker inquires and pages it,
+or the speaker takes the slave's role for that once, with whatever the phone's address allows,
+and asks for a role switch.
+
 ## Testing
 
 Development runs on an ESP32-C6FH4, revision v0.2, with 4 MB of embedded flash,
