@@ -64,3 +64,22 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
 - A **descriptor**, 16 bytes: its first half-word the length times 8, word 2 the buffer's offset.
   The TX buffer holds the PDU's header at byte 16, its length at 17 and the payload from 18;
   the RX buffer a status word at 12, RSSI at 15, a time stamp at 16, and the header after the access address at 28.
+
+## Runs on the board
+
+`prog/blesched.c` on the ESP32-C6FH4 v0.2, 2026-12-19, with the PC's Intel adapter scanning through BlueZ 5.88:
+
+- **The link layer's clock runs once 0x600a1030 is written 1**, as `r_ble_phy_init` does after `r_ble_phy_init_registers`.
+  Before that it stays at 0, whatever clocks are forced on; after it, it counts about one a microsecond.
+  The RTC timer at 0x600ae058 and the BLE timer at 0x600a8524 stayed still throughout, and the scheduler needs neither.
+- **The scheduler runs an item handed to it as the controller's DTM hands one**:
+  0x600a102c written 1, the item's offset into 0x600a18fc, then `r_ble_lll_sched_run`'s writes ending with 0x600a1028 1.
+  Every item ended, 0x600a130c's bit 3 set, 0x600a1900 reading 0xe0000000 with the item's offset;
+  from the hand-over, with the item's start 1000 ticks ahead, an ended item took 1296 to 2742 ticks.
+- **An advertisement was heard.**
+  With the link state's bit 28 set, the hardware's whitening on, and the BLE channel's index in item word 5's low 7 bits,
+  the PC's scan found "rvuos-sched" from E6:C5:16:38:38:5A, the program's address (`swwhite=0`, `lpdiv=4`).
+  So word 5's low bits are the whitening's channel index, which br_c6_radio.c's 0x7f leaves at a raw channel's.
+  Of these runs a third of the items did not end within 5 ms; which channel's is not yet told.
+- With the whitening done in software and the hardware's off (`swwhite=1`), every item ended and nothing was heard;
+  the hardware still appends its own CRC after the payload, so the cause is open.
