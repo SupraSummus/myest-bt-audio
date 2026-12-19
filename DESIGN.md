@@ -268,6 +268,46 @@ so the PC can be the speaker's phone and, later, the source's speaker.
 `tools/bt-agent.py` is BlueZ's agent while a test runs, so that pairing and authorizing the speaker need nobody at the PC;
 it answers for the speaker's address alone.
 
+### The DAC on the development board
+
+The ESP32-C6 sits on Seeed's XIAO ESP32-C6.
+Its header pins map to GPIOs as Seeed's wiki gives them
+("Getting Started with Seeed Studio XIAO ESP32C6", Pin Map):
+D0 to D2 are GPIO0 to GPIO2, the header's only ADC inputs,
+D3 is GPIO21, D4 GPIO22, D5 GPIO23, D6 GPIO16, D7 GPIO17,
+D8 GPIO19, D9 GPIO20 and D10 GPIO18.
+GPIO3 and GPIO14 drive the board's RF switch,
+GPIO9 its BOOT button and GPIO15 its user LED;
+none of them reaches a header pin.
+
+The DAC is wired as built on the board, 2026-12-19:
+
+| Breakout | XIAO | GPIO |
+|---|---|---|
+| WSEL | D10 | GPIO18 |
+| DIN | D9 | GPIO20 |
+| BCLK | D8 | GPIO19 |
+| VIN | 5V | |
+| GND | GND | |
+
+The C6 routes I2S's signals to any GPIO through its GPIO matrix
+(ESP32-C6 Technical Reference Manual, "IO MUX and GPIO Matrix"),
+so which of D8 to D10 carries which line is for the program to follow.
+The three lines avoid:
+
+- the strapping pins, GPIO4, GPIO5, GPIO8, GPIO9 and GPIO15
+  (ESP32-C6 datasheet, "Strapping Pins"),
+  none of which is on D8 to D10;
+- D6 and D7, UART0's TXD and RXD,
+  where the ROM prints its boot messages;
+- D0 to D2, left free for the ADC.
+
+MUTE, PLL, SF0, SF1, SCLK and DEEM are left open, at the breakout's defaults,
+see "The DAC: UDA1334ATS on Adafruit's breakout".
+The 5V pin carries USB's VBUS.
+Unconfirmed: that it carries nothing when the board runs on a battery,
+in which case VIN moves to 3V3.
+
 ## Bluetooth Classic on a BLE radio
 
 A2DP needs no EDR.
