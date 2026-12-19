@@ -15,8 +15,8 @@ struct a2dp_sink_ops {
     /* A whole L2CAP frame, its basic header first, to send over the link; false if it cannot go now. */
     bool (*send)(void *ctx, const uint8_t *frame, uint16_t len);
     void (*log)(void *ctx, const char *line);
-    /* The SBC frames of one media packet, after its RTP header and SBC's payload header; count frames. */
-    void (*media)(void *ctx, const uint8_t *sbc, uint16_t len, uint8_t count);
+    /* One whole SBC frame of the stream, in the order they came. */
+    void (*media)(void *ctx, const uint8_t *frame, uint16_t len);
 };
 
 struct a2dp_sink_stats {
@@ -31,8 +31,6 @@ void a2dp_sink_on_frame(const uint8_t *frame, uint16_t len);
 /* About ten times a second. */
 void a2dp_sink_tick(void);
 bool a2dp_sink_streaming(void);
-/* The SBC configuration the source set: AVDTP's four codec bytes, or zeros before it. */
-void a2dp_sink_config(uint8_t out[4]);
 void a2dp_sink_stats(struct a2dp_sink_stats *out);
 
 #endif

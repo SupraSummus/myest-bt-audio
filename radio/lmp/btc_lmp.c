@@ -550,11 +550,25 @@ static void fill_rand(btc_lmp_t *lmp, uint8_t *buf, size_t len)
     }
 }
 
-/* The peer's own packets stay at one slot: the C6 takes 1-slot packets only (46-byte capture). */
-static void tx_max_slot_1(btc_lmp_t *lmp)
+/* The longest packet the peer may send: what our receiver takes, rx_slots, see btc_lmp_init. */
+static void tx_max_slot(btc_lmp_t *lmp)
 {
-    uint8_t ms1[2] = { (uint8_t)((LMP_MAX_SLOT << 1) | my_init_tid(lmp)), lmp->peer_slots_we_take >= 3u ? 3u : 1u };
-    tx_pdu(lmp, ms1, 2u);
+    uint8_t ms[2] = { (uint8_t)((LMP_MAX_SLOT << 1) | my_init_tid(lmp)), lmp->rx_slots };
+    tx_pdu(lmp, ms, 2u);
+}
+
+/*
+ * Our LMP_setup_complete, once: as soon as the peer accepts the host connection, or in answer to the peer's.
+ * Pairing then runs on a connection the peer's host knows of, which Secure Simple Pairing needs, as the peer's host
+ * confirms it: a PC's host learns of the connection only from both sides' LMP_setup_complete
+ * (Core v5.4 Vol 2 Part C 4.1.2; measured with BlueZ 5.88, see DESIGN.md).
+ */
+static void tx_setup_complete(btc_lmp_t *lmp)
+{
+    if (!lmp->setup_complete_sent) {
+        lmp->setup_complete_sent = true;
+        tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
+    }
 }
 
 static void peer_max_slots(btc_lmp_t *lmp, uint8_t slots, uint8_t why, uint8_t err)
@@ -571,11 +585,6 @@ static void finish_setup(btc_lmp_t *lmp, bool ok, uint8_t err_reason)
         return;
     }
     lmp->setup_finished = true;
-    /* Both sides send LMP_setup_complete before any L2CAP (Core v5.4 Vol 2 Part C 4.1.2); a PC waits for ours. */
-    if (ok && !lmp->setup_complete_sent) {
-        lmp->setup_complete_sent = true;
-        tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
-    }
     if (ok && !lmp->is_slave_sim && lmp->goal == BTC_LMP_GOAL_CONNECT && lmp->peer_max_slots_allowed < 3u) {
         /* LMP_max_slot_req "can be sent at any time after connection setup is completed" (Core Spec Vol 2 Part C
          * 4.1.10): asking with the first PDUs of the setup, as this did until the third sound trial, is too early.
@@ -753,7 +762,8 @@ static void send_comb_key(btc_lmp_t *lmp)
 
 
 void btc_lmp_init(btc_lmp_t *lmp, const btc_lmp_ops_t *ops,
-                             const uint8_t local_bdaddr[6], const char *local_name, const char *pin_code)
+                             const uint8_t local_bdaddr[6], const char *local_name, const char *pin_code,
+                             uint8_t rx_slots)
 {
     if (!lmp) {
         return;
@@ -772,6 +782,7 @@ void btc_lmp_init(btc_lmp_t *lmp, const btc_lmp_ops_t *ops,
     strncpy(lmp->pin_code, pin, sizeof(lmp->pin_code) - 1u);
     lmp->pin_len = (uint8_t)strlen(lmp->pin_code);
 
+    lmp->rx_slots = rx_slots >= 3u ? 3u : 1u;
     lmp->enc_key_size = 16u;
     /* IO_Capability = 0x03 (NoInputNoOutput), OOB = 0x00, Auth_Req = 0x02 (Dedicated/General Bonding, no MITM) */
     lmp->local_iocap[0] = 0x03u;
@@ -815,8 +826,10 @@ void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_lmp_goal_t 
     uint8_t saved_lk[16];
     memcpy(saved_lk, lmp->link_key, 16u);
     bool slave_sim = lmp->is_slave_sim;
+    uint8_t rx_slots = lmp->rx_slots;
 
     memset(lmp, 0, sizeof(*lmp));
+    lmp->rx_slots = rx_slots;
     lmp->ops = saved_ops;
     memcpy(lmp->local_bdaddr, saved_local, 6u);
     memcpy(lmp->peer_bdaddr, peer_bdaddr, 6u);
@@ -844,9 +857,8 @@ void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_lmp_goal_t 
         return;
     }
 
-    /* 1. Force Slave->Master 1-slot max immediately so C6 single-slot capture never overflows */
-    uint8_t ms1[2] = { (uint8_t)((LMP_MAX_SLOT << 1) | tid), 1u };
-    tx_pdu(lmp, ms1, 2u);
+    /* 1. The longest packet the peer may send, before it sends any. */
+    tx_max_slot(lmp);
 
     /* 2. Exchange LMP Version & Baseband Features */
     uint8_t ver[6] = { (uint8_t)((LMP_VERSION_REQ << 1) | tid), 0x09u, 0xE5u, 0x02u, 0x50u, 0x01u };
@@ -877,11 +889,12 @@ void btc_lmp_on_encryption_state(btc_lmp_t *lmp, uint8_t status, bool enc_on)
 }
 
 /* The speaker of the sound trials asks for multi-slot packets whenever it is told that it has one slot, and the
- * C6 takes 1-slot packets only (46-byte capture). Answered at once with LMP_not_accepted and LMP_max_slot 1, the
+ * C6 took 1-slot packets only (46-byte capture), as rx_slots 1 still says. Answered at once with LMP_not_accepted and LMP_max_slot 1, the
  * exchange ran about 50 times a second and took half of the link (sound trial 8). Answered with LMP_not_accepted
  * alone ("Device requests a maximum number of slots. Remote Device rejects", Core Spec Vol 2 Part C 4.1.10,
  * sequence 20), the speaker went over to packets the C6 cannot take (sound trial 10). So the answer of trial 8,
- * under which the speaker kept to 1-slot packets, goes out at the pace of this tick. */
+ * under which the speaker kept to 1-slot packets, goes out at the pace of this tick; a request within rx_slots is
+ * accepted at once. */
 void btc_lmp_on_tick(btc_lmp_t *lmp)
 {
     if (!lmp) {
@@ -897,13 +910,8 @@ void btc_lmp_on_tick(btc_lmp_t *lmp)
         return;
     }
     lmp->peer_slot_req_waiting = false;
-    if (lmp->peer_slots_we_take >= 3u) {
-        /* A receiver that takes 3-slot packets, see btc_lmp.h: the peer's request is granted. */
-        tx_accepted(lmp, LMP_MAX_SLOT_REQ, lmp->peer_slot_req_tid);
-        return;
-    }
     tx_not_accepted(lmp, LMP_MAX_SLOT_REQ, 0x20u, lmp->peer_slot_req_tid);
-    tx_max_slot_1(lmp);
+    tx_max_slot(lmp);
 }
 
 uint8_t btc_lmp_trace_read(const btc_lmp_t *lmp, btc_lmp_rec_t *out, uint8_t max_out)
@@ -1172,7 +1180,7 @@ void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
 
     case LMP_MAX_SLOT_REQ: {
         uint8_t req_slots = (len >= 2u) ? pdu[1] : 1u;
-        if (lmp->is_slave_sim || req_slots <= 1u) {
+        if (lmp->is_slave_sim || req_slots <= lmp->rx_slots) {
             tx_accepted(lmp, LMP_MAX_SLOT_REQ, tid);
         } else {
             /* Refused, but not at once: see btc_lmp_on_tick. */
@@ -1204,10 +1212,7 @@ void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         break;
 
     case LMP_SETUP_COMPLETE:
-        if (!lmp->setup_complete_sent) {
-            lmp->setup_complete_sent = true;
-            tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
-        }
+        tx_setup_complete(lmp);
         break;
 
     case LMP_CLKOFFSET_REQ: {
@@ -1500,15 +1505,11 @@ void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             peer_max_slots(lmp, 3u, 1u, 0u);
             /* Sound trial 10: right after this LMP_accepted the speaker's packets came in with a bad CRC, 50 a
              * second, for as long as the setup waited. What we may send says nothing about what it may send. */
-            tx_max_slot_1(lmp);
+            tx_max_slot(lmp);
             break;
         case LMP_HOST_CONNECTION_REQ:
             lmp->host_conn_accepted = true;
-            if (lmp->early_setup_complete && !lmp->setup_complete_sent) {
-                /* The setup's end said before pairing, which then runs on a connection the peer's host knows of. */
-                lmp->setup_complete_sent = true;
-                tx_simple(lmp, LMP_SETUP_COMPLETE, my_init_tid(lmp));
-            }
+            tx_setup_complete(lmp);
             if (lmp->encrypted) {
                 finish_setup(lmp, true, 0u);
             } else {
@@ -1566,7 +1567,7 @@ void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         switch (rej_op) {
         case LMP_MAX_SLOT_REQ:
             peer_max_slots(lmp, lmp->peer_max_slots_allowed, 2u, err); /* a refusal leaves what was allowed */
-            tx_max_slot_1(lmp);
+            tx_max_slot(lmp);
             break;
         case LMP_HOST_CONNECTION_REQ:
             if (err == 0x05u || err == 0x06u) {

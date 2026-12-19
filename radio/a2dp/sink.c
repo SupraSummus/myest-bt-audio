@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "sbc.h"
 #include "sink.h"
 
 int snprintf(char *buf, size_t size, const char *fmt, ...); /* rvuos's radio glue */
@@ -42,8 +43,11 @@ enum { MSG_CMD = 0, MSG_GENERAL_REJECT = 1, MSG_ACCEPT = 2, MSG_REJECT = 3 };
 enum { INI_IDLE = 0, INI_SIG_CONNECTING, INI_DISCOVER, INI_GET_CAPS, INI_SET_CONF, INI_OPEN, INI_MEDIA_CONNECTING,
        INI_START, INI_DONE };
 
+static struct a2dp_sink_ops ops;
+static struct a2dp_sink_stats st;
+
+/* The link's state, all of it gone with the link. */
 static struct {
-    struct a2dp_sink_ops ops;
     struct chan chans[CHANS];
     uint16_t next_cid;
     uint8_t next_sig_id;
@@ -53,12 +57,11 @@ static struct {
     uint8_t av_cfg[4];
     uint8_t peer_seid;
     uint8_t ini, ini_label;
-    struct a2dp_sink_stats st;
 } s;
 
 static void say(const char *fmt, ...)
 {
-    if (!s.ops.log) {
+    if (!ops.log) {
         return;
     }
     char line[120];
@@ -67,7 +70,7 @@ static void say(const char *fmt, ...)
     int vsnprintf(char *buf, size_t size, const char *f, va_list args);
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    s.ops.log(s.ops.ctx, line);
+    ops.log(ops.ctx, line);
 }
 
 static void put16(uint8_t *p, uint16_t v)
@@ -90,8 +93,8 @@ static void send_on(uint16_t cid, const uint8_t *p, uint16_t n)
     put16(frame, n);
     put16(frame + 2, cid);
     memcpy(frame + 4, p, n);
-    if (s.ops.send(s.ops.ctx, frame, (uint16_t)(4u + n))) {
-        s.st.frames_out++;
+    if (ops.send(ops.ctx, frame, (uint16_t)(4u + n))) {
+        st.frames_out++;
     }
 }
 
@@ -250,7 +253,7 @@ static void on_signalling(const uint8_t *p, uint16_t n)
             break;
         }
         case 0x06: { /* disconnection request */
-            uint16_t dcid = get16(d), scid = get16(d + 2);
+            uint16_t dcid = get16(d);
             sig(0x07, id, d, 4);
             struct chan *c = by_local(dcid);
             if (c) {
@@ -263,7 +266,6 @@ static void on_signalling(const uint8_t *p, uint16_t n)
                 }
                 c->state = CH_FREE;
             }
-            (void)scid;
             break;
         }
         case 0x07: /* disconnection response */
@@ -355,7 +357,11 @@ static bool de(const uint8_t *p, uint16_t n, uint16_t *head, uint32_t *size)
     return *head + *size <= n;
 }
 
-/* Whether a service search pattern names one of the record's UUIDs. */
+/* The record's UUIDs: A2DP's sink and profile, L2CAP, AVDTP, the public browse group. */
+static const uint16_t our_uuids[] = { 0x110b, 0x110d, 0x0100, 0x0019, 0x1002 };
+
+/* Whether a service search pattern names one of the record's UUIDs: a 16-bit UUID, or one of 32 or 128 bits
+ * whose bits 16 to 31 hold it, the Bluetooth base UUID's. */
 static bool pattern_matches(const uint8_t *p, uint16_t n)
 {
     uint16_t head;
@@ -370,12 +376,13 @@ static bool pattern_matches(const uint8_t *p, uint16_t n)
         if (!de(q, (uint16_t)(end - q), &h, &sz)) {
             return false;
         }
-        uint16_t u = 0;
         if ((q[0] >> 3) == 3 && sz >= 2) {
-            u = (uint16_t)(q[h + (sz == 16 ? 2 : sz == 4 ? 2 : 0)] << 8 | q[h + (sz == 16 ? 3 : sz == 4 ? 3 : 1)]);
-        }
-        if (u == 0x110b || u == 0x110d || u == 0x0100 || u == 0x0019 || u == 0x1002) {
-            return true;
+            const uint8_t *v = q + h + (sz == 2 ? 0 : 2);
+            for (uint32_t i = 0; i < sizeof(our_uuids) / sizeof(our_uuids[0]); i++) {
+                if (our_uuids[i] == (uint16_t)(v[0] << 8 | v[1])) {
+                    return true;
+                }
+            }
         }
         q += h + sz;
     }
@@ -425,7 +432,7 @@ static void on_sdp(struct chan *c, const uint8_t *p, uint16_t n)
     if (n < 5) {
         return;
     }
-    s.st.sdp_requests++;
+    st.sdp_requests++;
     uint8_t pdu = p[0];
     uint16_t tid = (uint16_t)(p[1] << 8 | p[2]);
     const uint8_t *q = p + 5;
@@ -546,7 +553,7 @@ static void on_avdtp(const uint8_t *p, uint16_t n)
     const uint8_t *d = p + 2;
     uint16_t dn = (uint16_t)(n - 2u);
     if (msg == MSG_CMD) {
-        s.st.avdtp_cmds++;
+        st.avdtp_cmds++;
         say("avdtp: command %u", id);
         switch (id) {
         case AV_DISCOVER: {
@@ -709,26 +716,7 @@ static void ini_next(void)
     }
 }
 
-/* ---- media: RTP and SBC's payload header, then SBC frames ---- */
-
-static uint16_t sbc_frame_len(const uint8_t *f, uint16_t n)
-{
-    if (n < 4 || f[0] != 0x9c) {
-        return 0;
-    }
-    uint8_t blocks = (uint8_t)(4u * (((f[1] >> 4) & 3u) + 1u));
-    uint8_t mode = (f[1] >> 2) & 3u, subbands = (f[1] & 1u) ? 8 : 4, bitpool = f[2];
-    uint8_t ch = mode == 0 ? 1 : 2;
-    uint32_t bits;
-    if (mode < 2) {
-        bits = (uint32_t)blocks * ch * bitpool;
-    } else if (mode == 2) {
-        bits = (uint32_t)blocks * bitpool;
-    } else {
-        bits = (uint32_t)subbands + (uint32_t)blocks * bitpool;
-    }
-    return (uint16_t)(4u + (4u * subbands * ch) / 8u + (bits + 7u) / 8u);
-}
+/* ---- media: RTP, SBC's payload header, then SBC frames, A2DP 1.4 4.3.4 ---- */
 
 static void on_media(const uint8_t *p, uint16_t n)
 {
@@ -745,21 +733,20 @@ static void on_media(const uint8_t *p, uint16_t n)
     if (n <= at) {
         return;
     }
-    uint8_t count = p[at] & 0x0fu;
-    at++;
-    s.st.media_packets++;
-    uint16_t off = at;
+    uint8_t count = p[at++] & 0x0fu;
+    st.media_packets++;
     for (uint8_t i = 0; i < count; i++) {
-        uint16_t fl = sbc_frame_len(p + off, (uint16_t)(n - off));
-        if (!fl || off + fl > n) {
-            s.st.sbc_bad++;
-            break;
+        sbc_params_t sp;
+        uint16_t len = sbc_header(p + at, (uint16_t)(n - at), &sp);
+        if (!len || at + len > n) {
+            st.sbc_bad++;
+            return;
         }
-        s.st.sbc_frames++;
-        off = (uint16_t)(off + fl);
-    }
-    if (s.ops.media) {
-        s.ops.media(s.ops.ctx, p + at, (uint16_t)(n - at), count);
+        st.sbc_frames++;
+        if (ops.media) {
+            ops.media(ops.ctx, p + at, len);
+        }
+        at = (uint16_t)(at + len);
     }
 }
 
@@ -776,12 +763,18 @@ static void chan_opened(struct chan *c)
 
 /* ---- the link ---- */
 
-void a2dp_sink_init(const struct a2dp_sink_ops *ops)
+static void forget_link(void)
 {
     memset(&s, 0, sizeof(s));
-    s.ops = *ops;
     s.next_cid = 0x0040;
     s.next_sig_id = 1;
+}
+
+void a2dp_sink_init(const struct a2dp_sink_ops *o)
+{
+    ops = *o;
+    memset(&st, 0, sizeof(st));
+    forget_link();
 }
 
 void a2dp_sink_link_up(void)
@@ -792,10 +785,7 @@ void a2dp_sink_link_up(void)
 
 void a2dp_sink_link_down(void)
 {
-    struct a2dp_sink_ops ops = s.ops;
-    struct a2dp_sink_stats st = s.st;
-    a2dp_sink_init(&ops);
-    s.st = st;
+    forget_link();
 }
 
 void a2dp_sink_on_frame(const uint8_t *f, uint16_t n)
@@ -803,7 +793,7 @@ void a2dp_sink_on_frame(const uint8_t *f, uint16_t n)
     if (n < 4) {
         return;
     }
-    s.st.frames_in++;
+    st.frames_in++;
     uint16_t len = get16(f), cid = get16(f + 2);
     if ((uint32_t)len + 4u > n) {
         return;
@@ -844,12 +834,7 @@ bool a2dp_sink_streaming(void)
     return s.av_streaming;
 }
 
-void a2dp_sink_config(uint8_t out[4])
-{
-    memcpy(out, s.av_cfg, 4);
-}
-
 void a2dp_sink_stats(struct a2dp_sink_stats *out)
 {
-    *out = s.st;
+    *out = st;
 }

@@ -131,3 +131,11 @@ br_c6_radio.c's, by its words; offsets are of 0x40800000.
 - **In fixed point the decoder keeps up**: subband samples in Q10, the cosines in Q14, the window in Q15, sums in 64 bits;
   the same tone decodes the same, RMS 360 to 363, 437 Hz by its zero crossings, its power at 440 Hz 10835 to 82493
   times that at 1 kHz, and 8 frames take 6.1 to 7.0 ms, 0.8 ms a frame: some 30 % of the core at 48 kHz.
+- **The same, rebuilt in layers** (`prog/speaker.c`, as `prog/brinq.c` became, on `radio/br_c6/`, `page=68:54:5a:ef:b7:07`):
+  the keys above became constants, a caught RX is read when its capture ends instead of after a wait in place,
+  and the capture's time follows from the address, 200 bytes at 8 us and 100 us more.
+  Two runs: each connected at the first page, paired, streamed and decoded the tone,
+  RMS 360 to 363, 437 Hz, its power at 440 Hz 5116 to 120214 times that at 1 kHz, 8 frames in 5.8 to 6.8 ms;
+  8033 and 8146 SBC frames, none malformed, and a wrong CRC on 2.2 % and 2.1 % of the PC's packets,
+  where `brinq` of the commit before had 1.6 % and 2.6 % in two runs the same day;
+  4 and 5 items late, during pairing, as `brinq` had 5 and 5.

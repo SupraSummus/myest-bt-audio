@@ -235,6 +235,17 @@ raw items on the 1 MHz grid, the hardware's whitening off,
 the correlator on the 32 low bits of a sync word, the rest of each packet in software.
 Its portable `br_ll/` is the engine above the radio.
 
+The layers are modules of their own, each with one job, and `radio/esp32c6/prog/speaker.c` only joins them:
+`radio/br_c6/` turns the engine's requests into the scheduler's items and gives back what they caught;
+`radio/br_ll/` is the baseband; `radio/lmp/` the link manager;
+`radio/a2dp/sink.c` L2CAP, SDP and AVDTP, which hands up whole SBC frames; `radio/a2dp/sbc.c` decodes them.
+What the bench measured is fixed in the code, not left to configuration:
+the items' times are constants of `br_c6.c`,
+the receiver's capture is 200 bytes, `BR_RX_LEN_TARGET`, enough for the PC's 3-slot packets,
+and the link manager offers the peer the slots the receiver takes and says LMP_setup_complete before pairing.
+Each was a key of the program while it was being found, and each had one value that worked;
+`radio/esp32c6/hw/btsched.md` keeps the runs that found them.
+
 **The speaker is the baseband's master: it pages the phone.**
 A slave receives on the master's access code, and the correlator takes the length of what follows
 from that sync word's fifth byte, so a slave's reception is bounded by a byte of the phone's address.

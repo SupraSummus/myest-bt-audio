@@ -90,9 +90,8 @@ typedef struct btc_lmp {
     bool    enc_started;
     bool    encrypted;
     bool    setup_finished;
-    bool    setup_complete_sent; /* our LMP_setup_complete, which goes once: first at the setup's end, or as the answer */
-    bool    early_setup_complete; /* send it as soon as the host connection is accepted, before pairing */
-    uint8_t peer_slots_we_take;  /* the longest packet the peer may send us, 1 or 3 slots; 1 unless set after start */
+    bool    setup_complete_sent; /* our LMP_setup_complete, which goes once, see tx_setup_complete */
+    uint8_t rx_slots;            /* the longest packet our receiver takes, 1 or 3 slots, see btc_lmp_init */
     uint8_t enc_key_size;
     uint8_t pending_au_rand[16];
     uint8_t expected_sres[4];
@@ -146,7 +145,8 @@ typedef struct btc_lmp {
 } btc_lmp_t;
 
 void btc_lmp_init(btc_lmp_t *lmp, const btc_lmp_ops_t *ops,
-                  const uint8_t local_bdaddr[6], const char *local_name, const char *pin_code);
+                  const uint8_t local_bdaddr[6], const char *local_name, const char *pin_code,
+                  uint8_t rx_slots); /* the longest packet our receiver takes, 1 or 3 slots (this repository's) */
 
 void btc_lmp_set_link_key(btc_lmp_t *lmp, const uint8_t link_key[16]);
 void btc_lmp_clear_link_key(btc_lmp_t *lmp);
